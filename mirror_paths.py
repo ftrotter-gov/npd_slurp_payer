@@ -41,11 +41,13 @@ def reconstruct_url_from_path(*, filepath, raw_root: str) -> str:
 
 def iter_mirror_files(*, raw_root: str):
     """Yield every regular file under the raw mirror root, in sorted order for
-    deterministic runs. Skips the pipeline's own metadata CSVs if present."""
+    deterministic runs. Skips the pipeline's own metadata CSVs if present, and the
+    reserved `_harvest/` dir (Step-10 FHIR harvest manifests + the data-quality
+    report live there and are NOT payer directory content)."""
     root = Path(raw_root)
     if not root.exists():
         return
     skip = {"classification.csv", "data_lineage.csv"}
     for path in sorted(root.rglob("*")):
-        if path.is_file() and path.name not in skip:
+        if path.is_file() and path.name not in skip and "_harvest" not in path.relative_to(root).parts:
             yield path

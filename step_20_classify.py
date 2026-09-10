@@ -65,14 +65,23 @@ def _mrjson_entry(e) -> bool:
             and "plans" in e)
 
 
-def _collect_strings(obj, out: list) -> None:
-    """Collect every string leaf value in a JSON structure."""
+# N3: a stored page can now be attacker-influenced FHIR content on the live path.
+# Bound the walk depth so a deeply-nested document cannot exhaust the native
+# recursion stack while collecting string leaves.
+_MAX_JSON_DEPTH = 200
+
+
+def _collect_strings(obj, out: list, _depth: int = 0) -> None:
+    """Collect every string leaf value in a JSON structure, up to a bounded depth
+    (deeper branches are ignored rather than risking a RecursionError)."""
+    if _depth > _MAX_JSON_DEPTH:
+        return
     if isinstance(obj, dict):
         for v in obj.values():
-            _collect_strings(v, out)
+            _collect_strings(v, out, _depth + 1)
     elif isinstance(obj, list):
         for v in obj:
-            _collect_strings(v, out)
+            _collect_strings(v, out, _depth + 1)
     elif isinstance(obj, str):
         out.append(obj)
 
@@ -104,7 +113,9 @@ def _analyze(*, data: bytes) -> dict:
     """Return {classification, resource_type, num_entries} for the given bytes."""
     try:
         obj = json.loads(data)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
+        # N3: a hostile/oversize-nested stored page can raise more than a decode
+        # error; classify it as "other" rather than letting it crash Step 20.
         return {"classification": "other", "resource_type": "", "num_entries": 0}
 
     resource_type = ""

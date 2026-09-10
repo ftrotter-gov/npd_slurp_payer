@@ -9,3 +9,8 @@ logs/*
 # The split (provenance-stamped) output belongs in the SEPARATE cache repo,
 # never in this public/CC0 repo.
 payer_split_data/
+# Manual canary-probe scratch (public Humana data, no PII, but not repo content).
+# The committed copy of the CapabilityStatement lives at
+# tests/fixtures/humana_capabilitystatement.json; this cache dir stays ignored.
+payer_raw_data_cache_canary/
+payer_url_list_canary.csv

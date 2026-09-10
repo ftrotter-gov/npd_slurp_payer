@@ -14,11 +14,14 @@ import argparse
 import csv
 import json
 import logging
+import re
+import shutil
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import List, Set, Tuple, Optional, Any
+from typing import Dict, List, Set, Tuple, Optional, Any
 from urllib.parse import urlparse, urljoin, urlunparse
 
 from dotenv import load_dotenv
@@ -32,11 +35,83 @@ from hardened_fetch_payer import (
     HardenedPayerFetcher, FetchError, UnsafeTargetError, OversizeError,
 )
 from storage import make_backend
+# The 7 Da Vinci PDex Plan-Net resource types are the single source of truth in
+# Step 20; reuse them here so the FHIR harvester's enumeration/discriminator can
+# never drift from what Step 20 will classify as fhir-plannet.
+from step_20_classify import PLAN_NET_TYPES
+
+# Lower-cased -> canonical map so an explicit endpoint segment like
+# `practitionerrole` or `organizationaffiliation` resolves to its CamelCase type.
+_PLAN_NET_BY_LOWER = {t.lower(): t for t in PLAN_NET_TYPES}
+
+# The FHIR resource types whose presence in a CapabilityStatement PROVES the
+# server is a patient-access clinical / claims API, never a public Plan-Net
+# directory. Any one of these is a hard, negative override in the WI-3
+# discriminator (STRICT). N5 widened the list beyond the original 6 to also cover
+# claims + encounter/clinical-record types that likewise imply a non-directory API.
+CLINICAL_RESOURCE_TYPES = frozenset({
+    "Patient", "Observation", "ExplanationOfBenefit", "Coverage",
+    "Condition", "MedicationRequest",
+    "Claim", "ClaimResponse", "Encounter", "Procedure", "DiagnosticReport",
+})
+
+# restful-security-service codes that do NOT imply an auth requirement (a public
+# Plan-Net directory may advertise CORS). Any OTHER declared service coding, the
+# SMART/OAuth `oauth-uris` security extension, or oauth/smart in the service text
+# is treated as auth-required (N5, consistent with the PO's STRICT-skip ruling).
+_SECURITY_OPEN_CODES = frozenset({"cors"})
+
+
+# --------------------------------------------------------------------------- #
+# Log / CSV hardening helpers (N1 / N2) -- applied to fetched-content-derived
+# strings on the first live-egress path.
+# --------------------------------------------------------------------------- #
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def _sanitize_log(value: Any) -> str:
+    """Strip CR/LF and other control chars from a fetched-content-derived string
+    before it is logged, so a hostile URL / `next`-link cannot forge or inject log
+    lines (log injection). Returns a single-line, control-char-free string."""
+    return _CONTROL_CHARS_RE.sub("", str(value))
+
+# The advertised search-enabled set a CapabilityStatement must cover to be treated
+# as a Plan-Net directory on the "search set" positive branch (WI-3).
+PLAN_NET_REQUIRED_SEARCH = frozenset({
+    "InsurancePlan", "Practitioner", "PractitionerRole", "Location", "Organization",
+})
+
+
+@dataclass
+class FhirConfig:
+    """Knobs for the FHIR Plan-Net harvester (WI-2 / WI-5), all with safe defaults.
+
+    max_pages:       MAX_FHIR_PAGES_PER_RESOURCE -- hard cap on Bundle `next` hops
+                     per resource endpoint (cycle / unbounded-chain guard).
+    same_host:       FHIR_SAME_HOST_PAGINATION -- only follow a `next` link that
+                     stays on the resource's host (PO default; an off-host next is
+                     refused and pagination stops + flags).
+    metadata_suffix: FHIR_METADATA_SUFFIX -- the path appended to a bare base to
+                     find the CapabilityStatement (default "metadata").
+    max_page_bytes:  MAX_FHIR_PAGE_BYTES -- per-page byte ceiling for the SECOND,
+                     smaller-capped hardened-fetcher instance the harvester uses
+                     for every (untrusted) probe/page fetch, so a hostile body
+                     cannot grow to MAX_DOWNLOAD_BYTES and OOM the JSON parser (F1).
+    max_source_bytes: MAX_FHIR_SOURCE_BYTES -- cumulative byte budget across ALL
+                     of one source's resource endpoints; harvest of that source
+                     stops + flags once exceeded (disk-exhaustion guard, N4).
+    """
+
+    max_pages: int = 200
+    same_host: bool = True
+    metadata_suffix: str = "metadata"
+    max_page_bytes: int = 64 * 1024 * 1024        # 64 MiB
+    max_source_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB
 
 
 class ConfigLoader:
     """Loads and manages configuration from .env file."""
-    
+
     @staticmethod
     def load_config():
         """Load configuration from .env file."""
@@ -94,6 +169,20 @@ class ConfigLoader:
         """Construct the per-host politeness gate from .env."""
         return PolitenessGate(
             delay_seconds=ConfigLoader._get_float('PER_HOST_DELAY_SECONDS', 1.0))
+
+    @staticmethod
+    def build_fhir_config() -> "FhirConfig":
+        """Construct the FHIR Plan-Net harvester config from .env (safe defaults)."""
+        same_host = os.getenv('FHIR_SAME_HOST_PAGINATION', 'true').strip().lower()
+        suffix = os.getenv('FHIR_METADATA_SUFFIX', '/metadata').strip().strip('/')
+        return FhirConfig(
+            max_pages=ConfigLoader._get_int('MAX_FHIR_PAGES_PER_RESOURCE', 200),
+            same_host=same_host not in ('false', '0', 'no', 'off'),
+            metadata_suffix=suffix or 'metadata',
+            max_page_bytes=ConfigLoader._get_int('MAX_FHIR_PAGE_BYTES', 64 * 1024 * 1024),
+            max_source_bytes=ConfigLoader._get_int(
+                'MAX_FHIR_SOURCE_BYTES', 2 * 1024 * 1024 * 1024),
+        )
 
     @staticmethod
     def build_raw_backend():
@@ -174,42 +263,49 @@ class URLParser:
     """Handles parsing and validation of URLs from CSV and JSON files."""
     
     @staticmethod
-    def parse_csv(*, csv_path: str) -> List[str]:
+    def parse_rows(*, csv_path: str) -> List[Tuple[List[str], str]]:
         """
-        Parse CSV file and extract valid URLs.
-        
-        Args:
-            csv_path: Path to the CSV file
-            
+        Parse the CSV into per-row (urls, response_format) tuples, preserving row
+        grouping so Step 10 can ROUTE each row by its 'Response Format' (WI-1): a
+        "FHIR JSON" row goes to the FHIR Plan-Net harvester, everything else
+        (blank, "Machine-readable JSON", any *index* label) to the legacy
+        doc-crawl. A row's space-separated URLs stay together as ONE unit because a
+        multi-URL FHIR row enumerates that source's explicit resource endpoints.
+
+        Validation is identical to the legacy parser: the 'URL' column is required,
+        every URL is validated, and an invalid URL raises ValueError (halts the
+        run) -- the seed CSV is operator-authored, so a malformed seed is a
+        configuration error, not a per-URL skip. The 'Response Format' column is
+        OPTIONAL; when absent every row is treated as doc-crawl (legacy behavior).
+
         Returns:
-            List of valid URLs
-            
+            List of (urls, response_format) for every row with >=1 URL.
+
         Raises:
-            ValueError: If a URL column contains invalid content
+            ValueError: missing 'URL' column, or an invalid URL value.
         """
-        urls = []
-        
+        rows: List[Tuple[List[str], str]] = []
+
         with open(csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
-            
-            if 'URL' not in reader.fieldnames:
+
+            if not reader.fieldnames or 'URL' not in reader.fieldnames:
                 raise ValueError(f"step_10_download.py Error: CSV file {csv_path} does not have a 'URL' column")
-            
+
             for line_num, row in enumerate(reader, start=2):  # Start at 2 to account for header
                 url_column = row.get('URL', '').strip()
-                
+                response_format = (row.get('Response Format') or '').strip()
+
                 # Skip empty URL columns
                 if not url_column:
                     continue
-                
-                # Split space-separated URLs
-                url_parts = url_column.split()
-                
-                for url_part in url_parts:
+
+                row_urls: List[str] = []
+                for url_part in url_column.split():
                     url_part = url_part.strip()
                     if not url_part:
                         continue
-                    
+
                     # Validate URL
                     if not URLParser._validate_url(url=url_part):
                         raise ValueError(
@@ -217,9 +313,33 @@ class URLParser:
                             f"URL column contents: {url_column}\n"
                             f"Invalid URL: {url_part}"
                         )
-                    
-                    urls.append(url_part)
-        
+
+                    row_urls.append(url_part)
+
+                if row_urls:
+                    rows.append((row_urls, response_format))
+
+        return rows
+
+    @staticmethod
+    def parse_csv(*, csv_path: str) -> List[str]:
+        """
+        Parse CSV file and extract valid URLs as a flat list (legacy shape,
+        preserved for callers that do not need per-row routing). Delegates to
+        parse_rows so validation semantics stay in one place.
+
+        Args:
+            csv_path: Path to the CSV file
+
+        Returns:
+            List of valid URLs
+
+        Raises:
+            ValueError: If a URL column contains invalid content
+        """
+        urls: List[str] = []
+        for row_urls, _response_format in URLParser.parse_rows(csv_path=csv_path):
+            urls.extend(row_urls)
         return urls
     
     @staticmethod
@@ -316,6 +436,212 @@ class URLParser:
             elif '/' in url_candidate and '://' not in url_candidate:
                 absolute_url = urljoin(base_url, url_candidate)
                 urls.add(absolute_url)
+
+
+class ResponseFormat:
+    """Routes a CSV row's 'Response Format' to a harvest mode (WI-1).
+
+    "FHIR JSON" -> the FHIR Plan-Net harvester (probe /metadata, discriminate,
+    query resource endpoints with Bundle pagination). Everything else -- blank,
+    "Machine-readable JSON", or any label naming an *index* -- takes the legacy
+    doc-crawl path BYTE-IDENTICALLY. A blank format defaults to doc-crawl so an
+    older, unlabeled CSV keeps its exact prior behavior.
+    """
+
+    FHIR = "fhir"
+    DOC_CRAWL = "doc-crawl"
+
+    @staticmethod
+    def route(*, response_format: str) -> str:
+        norm = (response_format or "").strip().lower()
+        # A row explicitly labeled as an INDEX of machine-readable files is a
+        # doc-crawl seed even if the word "fhir" appears in the label.
+        if "fhir" in norm and "index" not in norm:
+            return ResponseFormat.FHIR
+        return ResponseFormat.DOC_CRAWL
+
+
+@dataclass
+class FhirTarget:
+    """The derived shape of a FHIR JSON row (WI-2 / WI-4).
+
+    base_url:  the server base with any trailing `/metadata` or trailing
+               Plan-Net-type segment stripped (a bare base is used as-is).
+    probe_url: the URL to fetch for the CapabilityStatement -- `{base}/metadata`
+               for a bare base or a base+type-segment, the URL itself when it
+               already ends in `/metadata`, and the URL itself (as-is) when it
+               points at a concrete document (so content-sniff can hand an
+               index/url-list back to doc-crawl).
+    explicit_endpoints: {ResourceType: url} when the row enumerated its endpoints
+               (space-separated); these are AUTHORITATIVE for enumeration (WI-4).
+    probe_is_document: True when probe_url is the row URL itself (a concrete doc),
+               so a non-CapabilityStatement body is a doc-crawl candidate rather
+               than a hard flag+skip.
+    """
+
+    base_url: str
+    probe_url: str
+    explicit_endpoints: Dict[str, str] = field(default_factory=dict)
+    probe_is_document: bool = False
+
+    @staticmethod
+    def _split(url: str) -> Tuple[Any, List[str]]:
+        parsed = urlparse(url)
+        segs = [s for s in parsed.path.split('/') if s]
+        return parsed, segs
+
+    @staticmethod
+    def _rebuild(parsed, segs: List[str], *, trailing_slash: bool = False) -> str:
+        path = '/' + '/'.join(segs)
+        if trailing_slash and not path.endswith('/'):
+            path += '/'
+        return urlunparse(parsed._replace(path=path, query='', fragment=''))
+
+    @staticmethod
+    def derive(*, urls: List[str], metadata_suffix: str = "metadata") -> "FhirTarget":
+        suffix = metadata_suffix.strip('/').lower() or "metadata"
+
+        # Multi-URL row: an explicit endpoint list. The base is the common parent
+        # (first URL minus its trailing resource-type segment); each URL's last
+        # segment names a resource type.
+        if len(urls) > 1:
+            explicit: Dict[str, str] = {}
+            for u in urls:
+                _p, segs = FhirTarget._split(u)
+                if not segs:
+                    continue
+                canon = _PLAN_NET_BY_LOWER.get(segs[-1].lower())
+                if canon:
+                    explicit[canon] = u
+            parsed0, segs0 = FhirTarget._split(urls[0])
+            base = FhirTarget._rebuild(parsed0, segs0[:-1]) if segs0 else urls[0]
+            probe = base.rstrip('/') + '/' + suffix
+            return FhirTarget(base_url=base.rstrip('/'), probe_url=probe,
+                              explicit_endpoints=explicit)
+
+        url = urls[0]
+        parsed, segs = FhirTarget._split(url)
+        last = segs[-1].lower() if segs else ''
+
+        # Already the metadata endpoint -> probe it as-is; base drops it.
+        if last == suffix:
+            base = FhirTarget._rebuild(parsed, segs[:-1])
+            return FhirTarget(base_url=base.rstrip('/'), probe_url=url)
+
+        # Trailing Plan-Net resource-type segment -> base drops it, probe /metadata.
+        if last in _PLAN_NET_BY_LOWER:
+            base = FhirTarget._rebuild(parsed, segs[:-1]).rstrip('/')
+            return FhirTarget(base_url=base, probe_url=base + '/' + suffix)
+
+        # A concrete document (last segment carries a file extension, e.g.
+        # index.json / ProvidorUrlIndex.json) -> probe the URL itself and let
+        # content-sniff route it (Bundle -> store, url-list -> doc-crawl).
+        if '.' in (segs[-1] if segs else ''):
+            return FhirTarget(base_url=url, probe_url=url, probe_is_document=True)
+
+        # Bare base -> probe {base}/metadata (the load-bearing append: bare FHIR
+        # bases 400 without it).
+        base = url.rstrip('/')
+        return FhirTarget(base_url=base, probe_url=base + '/' + suffix)
+
+
+@dataclass
+class PlanNetVerdict:
+    """Result of the WI-3 discriminator: whether a CapabilityStatement describes a
+    PUBLIC Plan-Net directory, the reason, and the advertised search-enabled type
+    set (reused by enumeration so the two never disagree)."""
+
+    is_plan_net: bool
+    reason: str
+    search_types: Set[str] = field(default_factory=set)
+
+
+class PlanNetDiscriminator:
+    """Pure, negative-tested classifier for a FHIR CapabilityStatement (WI-3).
+
+    STRICT and fail-closed: any single patient-access clinical resource type, or
+    an auth-mandating security stanza, is a NEGATIVE OVERRIDE that WINS over every
+    positive signal -- the server is treated as NOT a public Plan-Net directory
+    and is flagged + skipped with ZERO resource GETs (the crawler must never even
+    attempt to read from a clinical/authn API). Only after those overrides clear
+    does a positive signal (Plan-Net IG citation, or the full Plan-Net search set)
+    make it a directory. This is deliberately conservative: a false "not Plan-Net"
+    only skips a source; a false "Plan-Net" would GET from the wrong kind of API.
+    """
+
+    @staticmethod
+    def _security_requires_auth(rest_entry: dict) -> bool:
+        """STRICT (N5): a public Plan-Net directory advertises NO auth. Treat as
+        auth-required any SMART/OAuth `oauth-uris` security extension, or any
+        declared security.service coding that is not an explicitly-open code
+        (e.g. `cors`), or oauth/smart in the service text."""
+        sec = rest_entry.get('security') or {}
+        # The standard SMART well-known endpoints declared as a security extension.
+        for ext in (sec.get('extension') or []):
+            if isinstance(ext, dict) and 'oauth-uris' in (ext.get('url') or '').lower():
+                return True
+        for svc in (sec.get('service') or []):
+            for coding in (svc.get('coding') or []):
+                code = (coding.get('code') or '').strip().lower()
+                # Any declared, non-open auth mechanism (OAuth, SMART-on-FHIR,
+                # Basic, Kerberos, Certificates, or anything unrecognized) -> auth.
+                if code and code not in _SECURITY_OPEN_CODES:
+                    return True
+            text = (svc.get('text') or '').lower()
+            if 'oauth' in text or 'smart' in text:
+                return True
+        return False
+
+    @staticmethod
+    def classify(*, capability_statement: Any) -> PlanNetVerdict:
+        if not isinstance(capability_statement, dict):
+            return PlanNetVerdict(False, "not-a-capabilitystatement")
+        if capability_statement.get('resourceType') != 'CapabilityStatement':
+            return PlanNetVerdict(False, "not-a-capabilitystatement")
+
+        rest = capability_statement.get('rest') or []
+        resource_types: Set[str] = set()
+        search_types: Set[str] = set()
+        auth_required = False
+
+        for entry in rest:
+            if not isinstance(entry, dict):
+                continue
+            if PlanNetDiscriminator._security_requires_auth(entry):
+                auth_required = True
+            for res in (entry.get('resource') or []):
+                rt = res.get('type')
+                if not rt:
+                    continue
+                resource_types.add(rt)
+                interactions = {i.get('code') for i in (res.get('interaction') or [])}
+                if 'search-type' in interactions:
+                    search_types.add(rt)
+
+        # --- NEGATIVE OVERRIDES (win over any positive signal) ---------------
+        clinical = resource_types & CLINICAL_RESOURCE_TYPES
+        if clinical:
+            return PlanNetVerdict(
+                False, "clinical-types:" + ",".join(sorted(clinical)), search_types)
+        if auth_required:
+            return PlanNetVerdict(False, "auth-required", search_types)
+
+        # --- POSITIVE SIGNALS ------------------------------------------------
+        igs: List[str] = []
+        igs += capability_statement.get('instantiates') or []
+        ig_val = capability_statement.get('implementationGuide')
+        if isinstance(ig_val, list):
+            igs += ig_val
+        elif isinstance(ig_val, str):
+            igs.append(ig_val)
+        ig_blob = " ".join(igs).lower()
+        if 'davinci-pdex-plan-net' in ig_blob or 'plan-net' in ig_blob or 'plannet' in ig_blob:
+            return PlanNetVerdict(True, "cites-plannet-ig", search_types)
+
+        if PLAN_NET_REQUIRED_SEARCH <= search_types:
+            return PlanNetVerdict(True, "advertises-plannet-search-set", search_types)
+
+        return PlanNetVerdict(False, "not-plannet-no-ig-no-search-set", search_types)
 
 
 class UnsafePathError(Exception):
@@ -590,6 +916,508 @@ class Downloader:
             return False, msg
 
 
+class DataQualityReport:
+    """Single-writer, idempotent per-run report of rows labeled "FHIR JSON" that
+    turned out NOT to be public Plan-Net directories, each with a reason code (the
+    NEW deliverable). Rows accumulate in memory during the run and are written
+    ONCE at the end, so a re-run truncate-rewrites deterministically. It lives
+    under the reserved `_harvest/` dir (skipped by iter_mirror_files, gitignored
+    under the raw root) and holds NO PII -- URLs and reason codes only.
+    """
+
+    COLUMNS = ["url", "probe_url", "reason_code", "detail"]
+    REL_PATH = "_harvest/data_quality_report.csv"
+
+    @staticmethod
+    def _csv_safe(value: Any) -> str:
+        """N1: neutralize CSV formula injection. A cell whose value begins with
+        `= + - @` (or a leading tab / CR, which some spreadsheets also treat as a
+        formula lead-in) is prefixed with a single quote so opening the report in
+        Excel/Sheets cannot execute it. Also strips embedded control chars so a
+        hostile URL cannot smuggle newlines into the CSV."""
+        s = _CONTROL_CHARS_RE.sub("", str(value))
+        if s and s[0] in ("=", "+", "-", "@"):
+            return "'" + s
+        return s
+
+    def __init__(self):
+        self._rows: List[dict] = []
+
+    def add(self, *, url: str, probe_url: str, reason_code: str, detail: str = "") -> None:
+        self._rows.append({
+            "url": url, "probe_url": probe_url,
+            "reason_code": reason_code, "detail": detail,
+        })
+
+    @property
+    def rows(self) -> List[dict]:
+        return list(self._rows)
+
+    def write(self, *, output_dir: str) -> Optional[Path]:
+        """Truncate-and-write the report. No-op (and removes any stale report) when
+        no rows were flagged, so a clean run leaves no misleading file."""
+        path = Path(output_dir) / self.REL_PATH
+        if not self._rows:
+            # A clean run must not leave a stale (now false) report behind.
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            return None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=self.COLUMNS)
+            writer.writeheader()
+            for row in self._rows:
+                writer.writerow({k: self._csv_safe(row.get(k, "")) for k in self.COLUMNS})
+        logging.info(f"Data-quality report: {len(self._rows)} flagged row(s) -> {path}")
+        return path
+
+
+class FhirHarvester:
+    """FHIR Plan-Net harvest mode (WI-2..WI-7).
+
+    For a "FHIR JSON" row: derive the base, probe `{base}/metadata` via the SAME
+    hardened fetcher, content-sniff the result, and -- only for a CapabilityStatement
+    the STRICT discriminator accepts as a public Plan-Net directory -- enumerate the
+    advertised (or row-explicit) Plan-Net resource endpoints and QUERY each with
+    safe, same-host Bundle `next` pagination, writing deterministic pages that
+    Step 20/30 then classify + split unchanged. Anything else is flagged in the
+    data-quality report and skipped with ZERO resource GETs; a mislabeled url-list
+    / index document is handed back to the doc-crawl.
+    """
+
+    def __init__(self, *, output_dir: str, fetcher: HardenedPayerFetcher,
+                 config: "FhirConfig", dq_report: "DataQualityReport",
+                 freshness_days: int, politeness: "PolitenessGate" = None,
+                 raw_backend=None):
+        self._output_dir = output_dir
+        # F1: the harvester fetches ONLY untrusted FHIR content (metadata probe +
+        # Bundle pages). Give it its OWN hardened-fetcher instance with a much
+        # smaller per-body cap so a hostile 512 MiB / deeply-nested page cannot
+        # reach json.loads and OOM the run. The frozen hardened_fetch_payer.py
+        # module is NOT modified -- this is a SECOND instance that copies the
+        # injected transport seams (resolver / connection_factory / clock) so
+        # tests and production behave identically.
+        self._fetcher = self._capped_fetcher(
+            base=fetcher, max_bytes=config.max_page_bytes)
+        self._config = config
+        self._dq = dq_report
+        self._freshness_days = freshness_days
+        self._politeness = politeness
+        self._raw_backend = raw_backend
+        # N4: cumulative bytes written for the source currently being harvested
+        # (reset at the start of each source); harvest stops when the budget is hit.
+        self._budget_left = config.max_source_bytes
+
+    @staticmethod
+    def _capped_fetcher(*, base: HardenedPayerFetcher,
+                        max_bytes: int) -> HardenedPayerFetcher:
+        """Clone `base` into a second HardenedPayerFetcher with a smaller
+        max_download_bytes, preserving every other setting AND the injected
+        transport seams. Reads only attributes set in the frozen module's
+        __init__; it does not modify that module (F1)."""
+        return HardenedPayerFetcher(
+            resolver=base._resolver, clock=base._clock,
+            connect_timeout=base._connect_timeout, read_timeout=base._read_timeout,
+            total_deadline=base._total_deadline, max_download_bytes=max_bytes,
+            max_redirects=base._max_redirects, max_retries=base._max_retries,
+            user_agent=base._user_agent, connection_factory=base._connection_factory)
+
+    # -- public entry ---------------------------------------------------------
+    def harvest_row(self, *, urls: List[str]) -> List[str]:
+        """Harvest one FHIR JSON row. Returns a list of URLs to DEFER to the
+        doc-crawl (a mislabeled index/url-list), or [] when the row was harvested
+        or flagged+skipped."""
+        target = FhirTarget.derive(
+            urls=urls, metadata_suffix=self._config.metadata_suffix)
+
+        # PO ruling: a non-:443 FHIR base is flagged+skipped for v1 (do NOT relax
+        # the :443-only guard). Detect it precisely here for a clear reason code
+        # rather than letting it surface as a generic unsafe-target.
+        try:
+            probe_port = urlparse(target.probe_url).port
+        except ValueError:
+            probe_port = None
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="malformed-url", detail="unparseable port")
+            return []
+        if probe_port not in (None, 443):
+            logging.error(f"Refused (non-:443 FHIR base): {target.probe_url}")
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="non-443-port", detail=f"port {probe_port}")
+            return []
+
+        # WI-7 freshness: skip the whole source if its manifest is still fresh.
+        manifest_path = self._manifest_path(base_url=target.base_url)
+        if FileSystemManager.is_file_fresh(
+                filepath=manifest_path, freshness_days=self._freshness_days):
+            logging.info(f"FHIR source fresh, skipping: {target.base_url}")
+            return []
+
+        # Probe the CapabilityStatement (or document) via the hardened fetcher.
+        probe_bytes = self._probe(target=target, urls=urls)
+        if probe_bytes is None:
+            return []  # already flagged in the data-quality report
+
+        try:
+            doc = json.loads(probe_bytes)
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError) as e:
+            # F1 secondary: a hostile/oversize-nested body can raise RecursionError
+            # (or MemoryError) rather than a clean decode error; flag + skip either
+            # way instead of letting it abort the run.
+            logging.warning(f"FHIR probe unparseable: {_sanitize_log(target.probe_url)}: {e}")
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="metadata-non-json", detail=str(e))
+            return []
+
+        rt = doc.get("resourceType") if isinstance(doc, dict) else None
+
+        # -- content-sniff precedence (PO ruling) -----------------------------
+        if rt == "CapabilityStatement":
+            return self._harvest_capability(target=target, cs=doc, urls=urls)
+        if rt == "Bundle":
+            return self._harvest_bundle(target=target, urls=urls)
+        if target.probe_is_document:
+            # A "FHIR JSON"-labeled concrete document that is neither a
+            # CapabilityStatement nor a Bundle is a url-list / index -> doc-crawl.
+            logging.info(
+                f"FHIR-labeled document is not a directory; deferring to doc-crawl: {urls}")
+            return list(urls)
+        # A bare/type-segment/metadata probe that returns non-CS, non-Bundle JSON
+        # is not a directory endpoint (WI-2 AC): flag + skip, zero resource GETs.
+        self._dq.add(url=urls[0], probe_url=target.probe_url,
+                     reason_code="metadata-not-capabilitystatement",
+                     detail=f"resourceType={rt}")
+        return []
+
+    # -- probe ----------------------------------------------------------------
+    def _probe(self, *, target: "FhirTarget", urls: List[str]) -> Optional[bytes]:
+        """Fetch the probe URL to a scratch file and return its bytes, or None
+        (flagged) on any refusal/unreachability. ZERO resource GETs happen here."""
+        scratch = Path(self._output_dir) / "_harvest" / "_probe" / (
+            self._safe_name(base_url=target.base_url) + ".json")
+        try:
+            result = self._fetch(url=target.probe_url, dest=scratch)
+        except UnsafeTargetError as e:
+            logging.error(f"Refused (unsafe FHIR probe target): {_sanitize_log(target.probe_url)} - {e}")
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="unsafe-target", detail=str(e))
+            return None
+        except OversizeError as e:
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="metadata-oversize", detail=str(e))
+            return None
+        except FetchError as e:
+            # 4xx (incl. 400/401/403), redirect exhaustion, or transient-exhausted.
+            reason = "metadata-unreachable"
+            msg = str(e)
+            if "401" in msg or "403" in msg:
+                reason = "auth-gated"
+            elif "400" in msg or "404" in msg:
+                reason = "metadata-4xx"
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code=reason, detail=msg)
+            return None
+
+        # F2 (#4): the fetcher follows redirects SSRF-safely per hop, but with no
+        # same-host pin -- so a same-host probe that 30x-redirects off-host would be
+        # stored under this payer's tree. Enforce the pin on the RESOLVED final URL.
+        if self._config.same_host:
+            probe_host = urlparse(target.probe_url).hostname
+            final_host = urlparse(result.final_url).hostname
+            if final_host != probe_host:
+                logging.error(
+                    f"FHIR metadata probe redirected off-host: "
+                    f"{_sanitize_log(result.final_url)}; refusing")
+                try:
+                    scratch.unlink()
+                except FileNotFoundError:
+                    pass
+                self._dq.add(url=urls[0], probe_url=target.probe_url,
+                             reason_code="metadata-off-host-redirect",
+                             detail=_sanitize_log(result.final_url))
+                return None
+
+        try:
+            data = scratch.read_bytes()
+        finally:
+            try:
+                scratch.unlink()
+            except FileNotFoundError:
+                pass
+        return data
+
+    # -- CapabilityStatement path (WI-3/4/5/6/7) ------------------------------
+    def _harvest_capability(self, *, target: "FhirTarget", cs: dict,
+                            urls: List[str]) -> List[str]:
+        verdict = PlanNetDiscriminator.classify(capability_statement=cs)
+        if not verdict.is_plan_net:
+            if verdict.reason.startswith("clinical"):
+                reason_code = "clinical"
+            elif verdict.reason == "auth-required":
+                reason_code = "auth-gated"
+            else:
+                reason_code = "not-plannet"
+            logging.warning(
+                f"Not a public Plan-Net directory ({verdict.reason}); flag+skip, "
+                f"zero resource GETs: {target.base_url}")
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code=reason_code, detail=verdict.reason)
+            return []
+
+        endpoints = self._enumerate(target=target, verdict=verdict)
+        if not endpoints:
+            self._dq.add(url=urls[0], probe_url=target.probe_url,
+                         reason_code="no-plannet-endpoints",
+                         detail="no advertised Plan-Net search endpoints")
+            return []
+
+        # WI-7: REPLACE this source's prior page set (scoped, proven-target delete
+        # confined to this source's subtree) before re-harvesting.
+        old_types = self._manifest_resource_types(base_url=target.base_url)
+        self._scoped_delete(base_url=target.base_url,
+                            resource_types=set(endpoints) | old_types)
+
+        self._budget_left = self._config.max_source_bytes  # N4: per-source budget
+        all_files: List[dict] = []
+        for rt in sorted(endpoints):
+            all_files.extend(self._paginate(
+                resource_type=rt, endpoint_url=endpoints[rt], base_url=target.base_url))
+        self._write_manifest(target=target, files=all_files,
+                             response_format="FHIR JSON")
+        return []
+
+    def _enumerate(self, *, target: "FhirTarget",
+                   verdict: "PlanNetVerdict") -> Dict[str, str]:
+        """WI-4: the row's explicit endpoints are authoritative; otherwise query
+        only advertised(search) ∩ PLAN_NET_TYPES (no GET for an unadvertised type)."""
+        if target.explicit_endpoints:
+            return dict(target.explicit_endpoints)
+        endpoints: Dict[str, str] = {}
+        for rt in sorted(verdict.search_types & PLAN_NET_TYPES):
+            endpoints[rt] = target.base_url.rstrip('/') + '/' + rt
+        return endpoints
+
+    # -- probe-is-a-Bundle path (PO content-sniff) ----------------------------
+    def _harvest_bundle(self, *, target: "FhirTarget", urls: List[str]) -> List[str]:
+        """The probe URL itself served a searchset/collection Bundle: store it and
+        follow its `next` (same-host, capped) as one 'Bundle' page set."""
+        old_types = self._manifest_resource_types(base_url=target.base_url)
+        self._scoped_delete(base_url=target.base_url,
+                            resource_types={"Bundle"} | old_types)
+        self._budget_left = self._config.max_source_bytes  # N4: per-source budget
+        files = self._paginate(resource_type="Bundle",
+                               endpoint_url=target.probe_url, base_url=target.base_url)
+        self._write_manifest(target=target, files=files, response_format="FHIR JSON")
+        return []
+
+    # -- safe Bundle pagination (WI-5/6) --------------------------------------
+    def _paginate(self, *, resource_type: str, endpoint_url: str,
+                  base_url: str) -> List[dict]:
+        page_dir = self._page_dir(base_url=base_url, resource_type=resource_type)
+        start_host = urlparse(endpoint_url).hostname
+        files: List[dict] = []
+        seen: Set[str] = set()
+        url = endpoint_url
+        page_idx = 0
+
+        while url:
+            if page_idx >= self._config.max_pages:
+                logging.warning(
+                    f"FHIR pagination cap ({self._config.max_pages}) hit for "
+                    f"{resource_type} at {base_url}; stopping")
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="pagination-cap",
+                             detail=f"{resource_type} exceeded {self._config.max_pages} pages")
+                break
+            if url in seen:
+                logging.warning(f"FHIR pagination cycle at {_sanitize_log(url)}; stopping")
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="pagination-cycle", detail=resource_type)
+                break
+            seen.add(url)
+            # WI-5: refuse an off-host `next` STRING before fetching it.
+            if self._config.same_host and urlparse(url).hostname != start_host:
+                logging.error(f"Refusing off-host FHIR next-link: {_sanitize_log(url)}")
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="pagination-off-host", detail=resource_type)
+                break
+
+            page_idx += 1
+            dest = page_dir / f"{page_idx:04d}.json"
+            try:
+                result = self._fetch(url=url, dest=dest)
+            except FetchError as e:
+                logging.error(f"FHIR page fetch failed: {_sanitize_log(url)} - {e}")
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="pagination-error", detail=str(e))
+                page_idx -= 1
+                break
+
+            # F2: a same-host `next` STRING can still 30x-redirect off-host. The
+            # fetcher re-validates each hop for SSRF but does not host-pin, so check
+            # the RESOLVED final URL and discard the page (wrong provenance) if it
+            # landed on another host.
+            if self._config.same_host and urlparse(result.final_url).hostname != start_host:
+                logging.error(
+                    f"FHIR next-link redirected off-host: "
+                    f"{_sanitize_log(result.final_url)}; discarding page + stopping")
+                try:
+                    dest.unlink()
+                except FileNotFoundError:
+                    pass
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="pagination-off-host-redirect",
+                             detail=_sanitize_log(result.final_url))
+                page_idx -= 1
+                break
+
+            # This page was reached BY FOLLOWING the previous page's `next`.
+            if files:
+                files[-1]["next_followed"] = True
+
+            page_bytes = dest.read_bytes()
+            next_url = self._extract_next(page_bytes=page_bytes, base=url)
+            files.append({
+                "request_url": url,
+                "resource_type": resource_type,
+                "page_index": page_idx,
+                "sha256": result.sha256,
+                "num_bytes": result.num_bytes,
+                "next_followed": False,
+            })
+            DownloadOrchestrator._publish_raw(
+                raw_backend=self._raw_backend, filepath=dest, output_dir=self._output_dir)
+
+            # N4: charge this page against the per-source byte budget; stop (with
+            # the page kept -- it is already within the per-page cap) once exceeded.
+            self._budget_left -= result.num_bytes
+            if self._budget_left <= 0:
+                logging.warning(
+                    f"FHIR source byte budget ({self._config.max_source_bytes}) "
+                    f"exhausted at {resource_type} {_sanitize_log(base_url)}; stopping")
+                self._dq.add(url=url, probe_url=endpoint_url,
+                             reason_code="source-byte-budget",
+                             detail=f"{resource_type} exceeded {self._config.max_source_bytes} bytes")
+                break
+            url = next_url
+
+        return files
+
+    @staticmethod
+    def _extract_next(*, page_bytes: bytes, base: str) -> Optional[str]:
+        """Return the absolute URL of link[relation=next], or None. A relative
+        next is resolved against the page's own request URL."""
+        try:
+            doc = json.loads(page_bytes)
+        except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
+            # F1 secondary: a hostile/oversize-nested page can raise more than a
+            # decode error. The page is already stored; treat it as having no next
+            # (pagination stops) rather than crashing the run.
+            return None
+        if not isinstance(doc, dict):
+            return None
+        for link in (doc.get("link") or []):
+            if isinstance(link, dict) and link.get("relation") == "next":
+                u = link.get("url")
+                if u:
+                    return urljoin(base, u)
+        return None
+
+    # -- deterministic page layout + manifest (WI-6) --------------------------
+    def _page_dir(self, *, base_url: str, resource_type: str) -> Path:
+        """`<output_dir>/<host>/<base-path>/<ResourceType>/` -- built through the
+        C1 traversal guard (url_to_filepath) so a hostile base segment cannot
+        escape the mirror root."""
+        parsed = urlparse(base_url)
+        host = parsed.netloc
+        base_segs = [s for s in parsed.path.split('/') if s]
+        synthetic = f"https://{host}/" + "/".join(base_segs + [resource_type, "0000.json"])
+        guarded = FileSystemManager.url_to_filepath(
+            url=synthetic, output_dir=self._output_dir)
+        return guarded.parent
+
+    def _manifest_path(self, *, base_url: str) -> Path:
+        parsed = urlparse(base_url)
+        return (Path(self._output_dir) / "_harvest"
+                / (self._safe_name(base_url=base_url) + ".json"))
+
+    @staticmethod
+    def _safe_name(*, base_url: str) -> str:
+        """`<host>__<base-path>` with path separators / ports flattened, for a
+        single manifest (and scratch) file per source."""
+        parsed = urlparse(base_url)
+        host = parsed.netloc.replace(':', '_')
+        base_path = parsed.path.strip('/').replace('/', '_') or 'root'
+        return f"{host}__{base_path}"
+
+    def _manifest_resource_types(self, *, base_url: str) -> Set[str]:
+        """Resource types recorded in this source's prior manifest (for the scoped
+        replace), or empty if none exists / it is unreadable."""
+        path = self._manifest_path(base_url=base_url)
+        if not path.exists():
+            return set()
+        try:
+            data = json.loads(path.read_bytes())
+        except (json.JSONDecodeError, OSError):
+            return set()
+        return {f.get("resource_type") for f in (data.get("files") or [])
+                if f.get("resource_type")}
+
+    def _scoped_delete(self, *, base_url: str, resource_types: Set[str]) -> None:
+        """WI-7 proven-target delete: remove ONLY this source's own
+        `<host>/<base-path>/<ResourceType>/` page dirs, each re-checked to be
+        confined under both the mirror root AND this source's subtree, so a
+        re-harvest never touches another source or the doc-crawl mirror."""
+        root = Path(self._output_dir).resolve()
+        parsed = urlparse(base_url)
+        source_root = (Path(self._output_dir) / parsed.netloc).joinpath(
+            *[s for s in parsed.path.split('/') if s]).resolve()
+        for rt in sorted(resource_types):
+            d = self._page_dir(base_url=base_url, resource_type=rt)
+            dr = d.resolve()
+            if not (dr == root or dr.is_relative_to(root)):
+                logging.error(f"Refusing scoped delete outside mirror root: {d}")
+                continue
+            if not (dr == source_root or dr.is_relative_to(source_root)):
+                logging.error(f"Refusing scoped delete outside source subtree: {d}")
+                continue
+            if d.exists() and d.is_dir():
+                shutil.rmtree(d)
+
+    def _write_manifest(self, *, target: "FhirTarget", files: List[dict],
+                        response_format: str) -> Path:
+        """Write the per-source harvest manifest deterministically (sorted, no
+        wall-clock time) so a re-run reproduces it byte-for-byte."""
+        parsed = urlparse(target.base_url)
+        manifest = {
+            "host": parsed.netloc,
+            "base_path": parsed.path.strip('/'),
+            "base_url": target.base_url,
+            "response_format": response_format,
+            "files": sorted(
+                files, key=lambda f: (f["resource_type"], f["page_index"])),
+        }
+        path = self._manifest_path(base_url=target.base_url)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        logging.info(
+            f"FHIR harvest manifest: {len(files)} page(s) -> {path}")
+        return path
+
+    # -- shared fetch (politeness + hardened transport) -----------------------
+    def _fetch(self, *, url: str, dest: Path):
+        normalized = URLNormalizer.to_https(url=url)
+        if normalized is None:
+            raise UnsafeTargetError(f"non-http(s) scheme: {url}")
+        if self._politeness is not None:
+            self._politeness.wait(host=urlparse(normalized).hostname or "")
+        FileSystemManager.ensure_directory_exists(filepath=dest)
+        return self._fetcher.fetch_to_file(url=normalized, dest_path=dest)
+
+
 class DownloadQueue:
     """Manages a queue of URLs to download with deduplication."""
     
@@ -661,7 +1489,7 @@ class DownloadOrchestrator:
     @staticmethod
     def run(*, csv_path: str, output_dir: str, freshness_days: int,
             fetcher: HardenedPayerFetcher, politeness: "PolitenessGate" = None,
-            raw_backend=None) -> None:
+            raw_backend=None, fhir_config: "FhirConfig" = None) -> None:
         """
         Main entry point for the download process.
 
@@ -674,33 +1502,78 @@ class DownloadOrchestrator:
             raw_backend: Optional StorageBackend to ALSO publish each raw file to
                 (e.g. a versioned S3 bucket when RAW_BACKEND=s3). The local mirror
                 at output_dir is always maintained regardless.
+            fhir_config: Optional FhirConfig for the FHIR Plan-Net harvest mode
+                (defaults are safe when omitted).
         """
+        if fhir_config is None:
+            fhir_config = FhirConfig()
+
         logging.info("="*70)
         logging.info("FHIR Dataset Downloader - Starting")
         logging.info(f"CSV file: {csv_path}")
         logging.info(f"Output directory: {output_dir}")
         logging.info(f"Freshness threshold: {freshness_days} days")
         logging.info("="*70)
-        
+
         # Load excluded domains
         logging.info("\nLoading excluded domains...")
         ExcludedDomains.load_excluded_domains()
-        
-        # Parse CSV to get starting URLs
+
+        # Parse CSV into per-row (urls, response_format) so each row can be ROUTED
+        # by its Response Format (WI-1).
         logging.info("\nParsing CSV file...")
         try:
-            urls = URLParser.parse_csv(csv_path=csv_path)
-            logging.info(f"Found {len(urls)} URLs in CSV file")
+            rows = URLParser.parse_rows(csv_path=csv_path)
+            logging.info(f"Found {len(rows)} URL row(s) in CSV file")
         except Exception as e:
             logging.error(f"step_10_download.py Error: Failed to parse CSV: {e}")
             raise
-        
+
+        # PHASE 0: route rows. "FHIR JSON" rows go to the FHIR Plan-Net harvester;
+        # everything else (and any FHIR row whose probe turns out to be a mislabeled
+        # url-list/index) feeds the legacy doc-crawl BYTE-IDENTICALLY.
+        logging.info("\n" + "="*70)
+        logging.info("PHASE 0: Routing rows (FHIR Plan-Net harvest vs doc-crawl)")
+        logging.info("="*70)
+        dq_report = DataQualityReport()
+        harvester = FhirHarvester(
+            output_dir=output_dir, fetcher=fetcher, config=fhir_config,
+            dq_report=dq_report, freshness_days=freshness_days,
+            politeness=politeness, raw_backend=raw_backend)
+        doc_crawl_urls: List[str] = []
+        fhir_rows = 0
+        try:
+            for row_urls, response_format in rows:
+                if ResponseFormat.route(response_format=response_format) != ResponseFormat.FHIR:
+                    doc_crawl_urls.extend(row_urls)
+                    continue
+                fhir_rows += 1
+                # F3: per-source blast-radius isolation. One source's uncaught
+                # failure (incl. RecursionError / MemoryError, both Exception
+                # subclasses) must NOT abort the other ~182 hosts or the doc-crawl:
+                # flag it in the data-quality report and continue to the next row.
+                try:
+                    doc_crawl_urls.extend(harvester.harvest_row(urls=row_urls))
+                except Exception as e:  # noqa: BLE001 - deliberate per-source barrier
+                    src = row_urls[0] if row_urls else ""
+                    logging.error(
+                        f"FHIR harvest crashed for {_sanitize_log(src)}; "
+                        f"skipping source, run continues: {e}")
+                    dq_report.add(url=src, probe_url="",
+                                  reason_code="harvest-error",
+                                  detail=_sanitize_log(f"{type(e).__name__}: {e}"))
+            logging.info(
+                f"Routed {fhir_rows} FHIR row(s); {len(doc_crawl_urls)} URL(s) to doc-crawl")
+        finally:
+            # Partial findings must survive a mid-run failure (F3): always write.
+            dq_report.write(output_dir=output_dir)
+
         # Phase 1: Download index files
         logging.info("\n" + "="*70)
         logging.info("PHASE 1: Downloading index files from CSV")
         logging.info("="*70)
         index_files = DownloadOrchestrator._download_phase_1(
-            urls=urls,
+            urls=doc_crawl_urls,
             output_dir=output_dir,
             freshness_days=freshness_days,
             fetcher=fetcher,
@@ -1037,6 +1910,7 @@ def main():
     fetcher = ConfigLoader.build_fetcher()
     politeness = ConfigLoader.build_politeness()
     raw_backend = ConfigLoader.build_raw_backend()
+    fhir_config = ConfigLoader.build_fhir_config()
 
     # Run the downloader
     try:
@@ -1046,7 +1920,8 @@ def main():
             freshness_days=freshness_days,
             fetcher=fetcher,
             politeness=politeness,
-            raw_backend=raw_backend
+            raw_backend=raw_backend,
+            fhir_config=fhir_config
         )
     except Exception as e:
         logging.error(f"step_10_download.py Error: Fatal error: {e}")

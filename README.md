@@ -6,7 +6,7 @@ Second generation project for the National Provider/Payer Directory to download 
 
 This project harvests public payer directory data (FHIR Plan-Net and the CY2027 machine-readable JSON format), mirrors it locally, and splits it into provenance-stamped per-entity files. It runs as a numbered pipeline driven by `go.py`:
 
-- **Step 10 — download**: mirror index files + referenced resources from a CSV of starting URLs into a raw filesystem mirror.
+- **Step 10 — download**: route each CSV row by its `Response Format` column, then either mirror index files + referenced resources (doc-crawl) or run the FHIR Plan-Net harvester, into a raw filesystem mirror (see **Step 10 routing** below).
 - **Step 20 — classify**: label every mirrored file (`fhir-plannet`, `machine-readable-json`, `index`, `other`) into a single-writer `classification.csv`.
 - **Step 30 — split**: split each FHIR Bundle / MRJSON file into one provenance-stamped file per entity, and write a single-writer `data_lineage.csv`.
 - **Step 40 — validate**: **advisory** Great Expectations / inlaw validation over the split layer — loads it into a local DuckDB, runs the `inlaw_tests/` suite, and renders GX Data Docs. Report-only: it exits `1` on a failed check as a *status signal*, but nothing downstream is gated on it (see **Validation** below).
@@ -58,11 +58,12 @@ python step_40_validate.py <split_output_dir>
 
 Configuration is managed through `.env` (see `example.env` for the fully documented list). Key variables:
 
-- **STARTING_URLS_CSV** — CSV of starting URLs (default `payer_url_list.csv`).
+- **STARTING_URLS_CSV** — CSV of starting URLs (default `payer_url_list.csv`). An optional `Response Format` column routes each row (see **Step 10 routing**); absent, every row takes the doc-crawl path.
 - **OUTPUT_DIRECTORY** — raw mirror root (default `payer_raw_data_cache`; gitignored).
 - **SPLIT_OUTPUT_DIRECTORY** — split-layer root (default `payer_split_data`; belongs in the separate cache repo, not this one).
 - **DOWNLOAD_FRESHNESS_DAYS** — skip files younger than this (default `1`).
 - **Hardened-transport knobs** — `MAX_DOWNLOAD_BYTES`, `MAX_REDIRECTS`, `PER_HOST_DELAY_SECONDS`, `FETCH_TOTAL_DEADLINE_SECONDS`, `FETCH_CONNECT_TIMEOUT_SECONDS`, `FETCH_READ_TIMEOUT_SECONDS`, `FETCH_MAX_RETRIES`.
+- **FHIR harvest knobs** — `MAX_FHIR_PAGES_PER_RESOURCE` (per-endpoint pagination cap, default `200`), `FHIR_SAME_HOST_PAGINATION` (restrict `next`-links + the resolved-final-URL host-pin to the endpoint's host, default `true`), `FHIR_METADATA_SUFFIX` (segment appended to a bare base for the probe URL, default `metadata`), `MAX_FHIR_PAGE_BYTES` (per-body ceiling for the harvester's own smaller-capped fetcher, default 64 MiB), `MAX_FHIR_SOURCE_BYTES` (per-source cumulative byte budget, default 2 GiB).
 - **Storage backends** — `RAW_BACKEND` / `SPLIT_BACKEND` = `local` | `s3` (see below).
 - **VALIDATION_SAMPLE_EVERY_N** — sampler cadence (default `500`).
 - **Step 40 (advisory validation)** — `VALIDATION_DUCKDB` (DuckDB file, default `<split>/_validation/payer_slurp.duckdb`), `GX_DATA_DOCS_DIR` (Data Docs output, default `<split>/_validation/gx_data_docs`), `INLAW_TESTS_DIR` (default `inlaw_tests`).
@@ -77,6 +78,24 @@ Downloads go through `hardened_fetch_payer.py`, a self-contained SSRF-safe HTTPS
 - uses the default verifying TLS context (never `verify=False`), separate connect/read timeouts plus an absolute wall-clock deadline (slowloris defense), an identifying `CMS-NPD` User-Agent, and retry-with-backoff on transient failures only.
 
 `http://` URLs are upgraded to `https://`; any other scheme is refused (logged, run continues). A per-host politeness gate spaces requests to the same origin.
+
+## Step 10 routing (doc-crawl vs. FHIR harvest)
+
+Step 10 reads an optional **`Response Format`** column and routes each row (PHASE 0) before any fetch:
+
+- **`Machine-readable JSON`, blank, or any value naming an *index*** → the **doc-crawl** path: the original two-phase crawler (index files, then referenced URLs), **byte-for-byte unchanged**. It never appends `/metadata` and never queries FHIR endpoints.
+- **`FHIR JSON`** → the **FHIR Plan-Net harvester**. Every fetch still goes through the same hardened transport.
+
+**The FHIR harvester** (`FhirHarvester`):
+
+1. **Derive the base + probe URL.** A bare base `…/api` probes `…/api/metadata`; a URL already ending in `/metadata` is probed as-is; a trailing Plan-Net **type** segment (`…/R4/Practitioner`) is stripped to the base and `/metadata` re-appended; a row that enumerates several endpoint URLs treats them as **explicit, authoritative** endpoints; a concrete document URL (`…/index.json`) is probed as-is. A **non-`:443`** base is flagged and skipped (the `:443`-only guard is never relaxed).
+2. **Probe `{base}/metadata`** and content-sniff the result. A `CapabilityStatement` → step 3. A `searchset`/`collection` `Bundle` → stored and paginated as a `Bundle` page set. A concrete document that is neither → **handed back to the doc-crawl**. A non-JSON / non-CapabilityStatement / 4xx / 401·403 probe → flagged, skipped, **zero resource GETs**.
+3. **Discriminate (STRICT).** The row proceeds **only** if the CapabilityStatement cites the Da Vinci PDex Plan-Net IG **or** advertises the full Plan-Net search set (`InsurancePlan, Practitioner, PractitionerRole, Location, Organization`). Any patient-access **clinical** type (`Patient, Observation, ExplanationOfBenefit, Coverage, Condition, MedicationRequest`) **or** an auth-mandating (`OAuth`/`SMART`) security stanza is a **negative override that wins** — the server is flagged as *not a public Plan-Net directory* and skipped with zero resource GETs. (The real Humana canary metadata is correctly rejected on this rule.)
+4. **Enumerate** the endpoints to query: the row's explicit endpoints when given, else advertised(`search`) ∩ Plan-Net types — never a GET for an unadvertised type.
+5. **Paginate safely.** Each endpoint is queried and its `Bundle.link[relation=next]` followed via the hardened fetcher (re-validated per hop). Following is **same-host** by default; an off-host or private-IP `next` is refused. A per-resource page cap and a seen-URL cycle guard bound the chain. Each page is written at `<host>/<base-path>/<ResourceType>/<nnnn>.json`, which Step 20/30 then classify + split unchanged.
+6. **Manifest + idempotency.** A per-source manifest under the reserved `_harvest/<host>__<base>.json` records each page (request URL, resource type, page index, `sha256`, byte count, whether its `next` was followed) with **no wall-clock** — re-runs are byte-stable. A non-fresh re-harvest **replaces** the source's page set via a scoped delete confined to that source's subtree (never another source, never the doc-crawl mirror).
+
+**Data-quality report.** Every "labeled `FHIR JSON` but not harvestable as a public Plan-Net directory" row is recorded — with the reason code — in `<raw root>/_harvest/data_quality_report.csv` (single writer, idempotent, **URLs + reason codes only, no PII**). Reason codes include `non-443-port`, `metadata-4xx`, `metadata-non-json`, `metadata-not-capabilitystatement`, `auth-gated`, `clinical`, `not-plannet`, `no-plannet-endpoints`, and the `pagination-*` guards. The reserved `_harvest/` directory (manifests + this report) is **excluded** from the raw mirror walk, so Steps 20/30 never treat it as payer content.
 
 ## Storage backends
 
@@ -113,7 +132,7 @@ Validation is **advisory** everywhere — report-only, and nothing in the pipeli
 .venv/bin/python -m pytest tests/ -q
 ```
 
-The suite covers the SSRF guard, the redirect/streaming/byte-cap/retry transport paths (via an injected fake transport — no live egress), classification, provenance/NPI, the split layer (including raw-mirror immutability and uuid5 idempotency), both storage backends (S3 via `moto`), the Step-10 transport-swap seams, `go.py` dispatch, and the Python-version guard. Phase-2 validation is covered too: the Step-40 advisory suite end-to-end (all-pass → exit 0; a malformed NPI, a duplicate `uuid5`, a tampered `sha256`, and incomplete FHIR-type coverage each → exit 1), the in-flight sampler (summary line on cadence, counts catching bad values, firing during real Steps 20/30), the `inlaw_compat` shim, and the version guard aborting Step 40 on 3.14.
+The suite covers the SSRF guard, the redirect/streaming/byte-cap/retry transport paths (via an injected fake transport — no live egress), classification, provenance/NPI, the split layer (including raw-mirror immutability and uuid5 idempotency), both storage backends (S3 via `moto`), the Step-10 transport-swap seams, `go.py` dispatch, and the Python-version guard. The **FHIR Plan-Net harvest** mode (`tests/test_step10_fhir_harvest.py`) is covered end-to-end through the same injected transport — routing, base derivation, the STRICT discriminator (including the **real Humana canary metadata** asserted *not* Plan-Net and a clinical CapabilityStatement proven to **block** with zero resource GETs), enumeration, safe pagination (both pages stored + split; off-host and private-IP `next` refused; cycle and cap terminated), the deterministic layout + byte-stable manifest, idempotent scoped re-harvest with no collateral deletion, and the data-quality report — all with **zero live egress**. Phase-2 validation is covered too: the Step-40 advisory suite end-to-end (all-pass → exit 0; a malformed NPI, a duplicate `uuid5`, a tampered `sha256`, and incomplete FHIR-type coverage each → exit 1), the in-flight sampler (summary line on cadence, counts catching bad values, firing during real Steps 20/30), the `inlaw_compat` shim, and the version guard aborting Step 40 on 3.14.
 
 ## Output structure
 
@@ -122,6 +141,13 @@ payer_raw_data_cache/          # raw mirror (gitignored)
     example.org/
         data/bundle.json
         index.json
+    fhir.example.org/          # FHIR harvest: deterministic page layout
+        api/
+            Practitioner/0001.json
+            Organization/0001.json
+    _harvest/                  # reserved: NOT payer content (excluded from the mirror walk)
+        fhir.example.org__api.json     # per-source manifest (byte-stable)
+        data_quality_report.csv        # URLs + reason codes only, no PII
 
 payer_split_data/              # split layer (separate cache repo)
     classification.csv
@@ -139,7 +165,7 @@ Domain names become top-level directories; raw URL paths are preserved exactly; 
 ## Architecture
 
 - **go.py** — pipeline runner; maps a step number to its script + `.env`-sourced args.
-- **step_10_download.py** — two-phase crawler (index files, then referenced resources) over the hardened transport.
+- **step_10_download.py** — Step-10 router: two-phase doc-crawler (index files, then referenced resources) **and** the FHIR Plan-Net harvester (`FhirTarget` base derivation, `PlanNetDiscriminator`, safe Bundle pagination, per-source manifests + the data-quality report), both over the hardened transport.
 - **hardened_fetch_payer.py** — the SSRF-safe streaming HTTPS fetcher.
 - **step_20_classify.py** — classifier + isolated `classify()` reused by Step 30.
 - **step_30_split.py** — Bundle/MRJSON splitter into provenance-stamped files.

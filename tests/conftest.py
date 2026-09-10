@@ -164,6 +164,115 @@ def other_bytes():
     return json.dumps({"hello": "world", "count": 5}).encode("utf-8")
 
 
+# --------------------------------------------------------------------------- #
+# FHIR Plan-Net harvest fixtures (Step-10 FHIR mode): CapabilityStatements and
+# paginated searchset Bundles, driven through the injected fake transport.
+# --------------------------------------------------------------------------- #
+PLAN_NET_7 = ["InsurancePlan", "Location", "Organization",
+              "OrganizationAffiliation", "Practitioner", "PractitionerRole",
+              "HealthcareService"]
+
+
+def _cap_resource(rt, *, search=True):
+    interactions = [{"code": "read"}]
+    if search:
+        interactions.append({"code": "search-type"})
+    return {"type": rt, "interaction": interactions}
+
+
+def plannet_capability_bytes(*, types=None, security=None, instantiates=None,
+                             implementation_guide=None):
+    """A CapabilityStatement. Defaults to a clean public Plan-Net directory: the
+    full Plan-Net search set advertised, NO clinical types, NO auth stanza."""
+    types = types if types is not None else list(PLAN_NET_7)
+    cs = {
+        "resourceType": "CapabilityStatement",
+        "status": "active",
+        "fhirVersion": "4.0.1",
+        "rest": [{
+            "mode": "server",
+            "resource": [_cap_resource(rt) for rt in types],
+        }],
+    }
+    if security is not None:
+        cs["rest"][0]["security"] = security
+    if instantiates is not None:
+        cs["instantiates"] = instantiates
+    if implementation_guide is not None:
+        cs["implementationGuide"] = implementation_guide
+    return json.dumps(cs).encode("utf-8")
+
+
+def plannet_capability_via_ig_bytes():
+    """A CapabilityStatement that is Plan-Net purely by IG citation (its advertised
+    resource set is deliberately sparse, so ONLY the IG signal can pass it)."""
+    return plannet_capability_bytes(
+        types=["InsurancePlan"],
+        instantiates=[
+            "http://hl7.org/fhir/us/davinci-pdex-plan-net/CapabilityStatement/plan-net"],
+    )
+
+
+def oauth_security():
+    return {"service": [{"coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/restful-security-service",
+        "code": "OAuth"}], "text": "OAuth2 using SMART-on-FHIR profile"}]}
+
+
+def oauth_uris_security():
+    """A security stanza whose ONLY auth signal is the standard SMART `oauth-uris`
+    extension (no service.coding) -- the N5-widened discriminator must still treat
+    it as auth-required."""
+    return {"extension": [{
+        "url": "http://fhir-registry.smarthealthit.org/StructureDefinition/oauth-uris",
+        "extension": [
+            {"url": "token", "valueUri": "https://auth.example.org/token"},
+            {"url": "authorize", "valueUri": "https://auth.example.org/authorize"},
+        ]}]}
+
+
+def basic_auth_security():
+    """A security stanza declaring HTTP Basic auth -- an 'unrecognized' (non-open)
+    service code the N5-widened discriminator must treat as auth-required."""
+    return {"service": [{"coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/restful-security-service",
+        "code": "Basic"}], "text": "HTTP Basic"}]}
+
+
+def cors_only_security():
+    """A security stanza advertising ONLY CORS -- an explicitly-open code that must
+    NOT be treated as an auth requirement (a public Plan-Net directory may set it)."""
+    return {"cors": True, "service": [{"coding": [{
+        "system": "http://terminology.hl7.org/CodeSystem/restful-security-service",
+        "code": "cors"}], "text": "CORS"}]}
+
+
+def clinical_capability_bytes():
+    """A patient-access CLINICAL CapabilityStatement (Humana-like): clinical types
+    present AND OAuth mandated -> the discriminator MUST reject it."""
+    return plannet_capability_bytes(
+        types=PLAN_NET_7 + ["Patient", "Coverage", "ExplanationOfBenefit"],
+        security=oauth_security())
+
+
+def searchset_page_bytes(*, next_url=None, entry_type="Practitioner", npi=None):
+    """A FHIR searchset Bundle page carrying one Plan-Net resource, with an
+    OPTIONAL link[relation=next] to drive pagination."""
+    resource = {"resourceType": entry_type, "id": entry_type.lower() + "-1"}
+    if npi:
+        resource["identifier"] = [
+            {"system": "http://hl7.org/fhir/sid/us-npi", "value": npi}]
+    bundle = {
+        "resourceType": "Bundle",
+        "type": "searchset",
+        "entry": [{"resource": resource}],
+        "link": [{"relation": "self", "url": "https://x/self"}],
+    }
+    if next_url:
+        bundle["link"].append({"relation": "next", "url": next_url})
+    return json.dumps(bundle).encode("utf-8")
+
+
 @pytest.fixture
 def raw_mirror(tmp_path):
     """A populated raw mirror under tmp_path/raw with one of each class."""

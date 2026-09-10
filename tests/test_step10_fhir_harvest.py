@@ -1,0 +1,894 @@
+"""Step 10 FHIR Plan-Net harvest mode (WI-1..WI-7) + the data-quality report.
+
+Every path is driven OFFLINE through the injected fake transport (fake resolver +
+fake connection factory) -- ZERO live egress -- plus the REAL Humana canary
+CapabilityStatement fixture for the WI-3 negative assertion. The safety gates are
+proven to BLOCK (clinical skip, off-host/private next-link, non-:443), not just to
+pass something clean (EICAR pattern).
+"""
+
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
+from step_10_download import (
+    ResponseFormat, URLParser, FhirTarget, PlanNetDiscriminator, FhirConfig,
+    FhirHarvester, DataQualityReport, DownloadOrchestrator, ConfigLoader,
+)
+from hardened_fetch_payer import HardenedPayerFetcher
+from storage import LocalDirBackend
+from step_20_classify import ClassifyOrchestrator, PLAN_NET_TYPES
+from step_30_split import SplitOrchestrator
+from mirror_paths import iter_mirror_files
+from conftest import (
+    FakeResponse, FakeConnectionFactory, make_resolver,
+    plannet_capability_bytes, plannet_capability_via_ig_bytes,
+    clinical_capability_bytes, oauth_security, searchset_page_bytes,
+    mrjson_bytes, index_bytes, VALID_NPI, PLAN_NET_7,
+    oauth_uris_security, basic_auth_security, cors_only_security,
+)
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+# A Da Vinci PDex Plan-Net IG citation -- lets a CapabilityStatement pass the
+# STRICT discriminator with a DELIBERATELY sparse advertised type set, so a
+# pagination/enumeration test can pin exactly which endpoints get queried.
+_IG = ["http://hl7.org/fhir/us/davinci-pdex-plan-net/CapabilityStatement/plan-net"]
+
+
+def _plannet_cs(types):
+    """A Plan-Net CapabilityStatement advertising exactly `types` (each search-
+    enabled), passing the discriminator via its IG citation."""
+    return plannet_capability_bytes(types=types, instantiates=_IG)
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+def _resp(body=b"{}", status=200, headers=None):
+    return FakeResponse(status=status, headers=headers or {}, body=body)
+
+
+def _harvester(tmp_path, responses, *, resolver_map=None, config=None,
+               freshness_days=0, out=None):
+    """Build a FhirHarvester over the fake transport; returns
+    (harvester, dq_report, output_dir, connection_factory)."""
+    factory = FakeConnectionFactory(responses)
+    fetcher = HardenedPayerFetcher(
+        resolver=make_resolver(resolver_map or {}), connection_factory=factory)
+    dq = DataQualityReport()
+    output_dir = str(out or (tmp_path / "raw"))
+    h = FhirHarvester(
+        output_dir=output_dir, fetcher=fetcher, config=config or FhirConfig(),
+        dq_report=dq, freshness_days=freshness_days)
+    return h, dq, output_dir, factory
+
+
+# =========================================================================== #
+# WI-1: route by Response Format
+# =========================================================================== #
+def test_route_fhir_vs_doccrawl():
+    assert ResponseFormat.route(response_format="FHIR JSON") == ResponseFormat.FHIR
+    assert ResponseFormat.route(response_format="Machine-readable JSON") == ResponseFormat.DOC_CRAWL
+    assert ResponseFormat.route(response_format="") == ResponseFormat.DOC_CRAWL
+    # A label naming an *index* is a doc-crawl seed even if it says "fhir".
+    assert ResponseFormat.route(response_format="FHIR index") == ResponseFormat.DOC_CRAWL
+
+
+def test_parse_rows_carries_format(tmp_path):
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text(
+        "Contract ID,URL,Response Format\n"
+        "H1,https://fhir.humana.com/api,FHIR JSON\n"
+        "H2,https://mr.example.org/mr.json,Machine-readable JSON\n"
+        "H3,https://a.org/x https://a.org/y,FHIR JSON\n")
+    rows = URLParser.parse_rows(csv_path=str(csv_path))
+    assert rows == [
+        (["https://fhir.humana.com/api"], "FHIR JSON"),
+        (["https://mr.example.org/mr.json"], "Machine-readable JSON"),
+        (["https://a.org/x", "https://a.org/y"], "FHIR JSON"),
+    ]
+
+
+def test_parse_csv_flat_shape_preserved(tmp_path):
+    """WI-8 regression: the legacy flat parse_csv is unchanged (list of URLs)."""
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text("URL\nhttps://a.org/x https://b.org/y\n\nhttps://c.org/z\n")
+    assert URLParser.parse_csv(csv_path=str(csv_path)) == [
+        "https://a.org/x", "https://b.org/y", "https://c.org/z"]
+
+
+def test_run_dispatches_fhir_row_to_harvester_mrjson_to_doccrawl(tmp_path, monkeypatch):
+    """WI-1 AC: a FHIR row goes to the FHIR harvester, an MRJSON row to doc-crawl."""
+    calls = {"fhir": []}
+
+    def _fake_harvest(self, *, urls):
+        calls["fhir"].append(urls)
+        return []
+
+    monkeypatch.setattr(FhirHarvester, "harvest_row", _fake_harvest)
+
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text(
+        "URL,Response Format\n"
+        "https://fhir.example.org/api,FHIR JSON\n"
+        "https://mr.example.org/mr.json,Machine-readable JSON\n")
+
+    # doc-crawl fetch of the MRJSON url (mrjson has no crawlable urls -> phase 2 no-op).
+    factory = FakeConnectionFactory([_resp(mrjson_bytes())])
+    fetcher = HardenedPayerFetcher(resolver=make_resolver(), connection_factory=factory)
+    DownloadOrchestrator.run(
+        csv_path=str(csv_path), output_dir=str(tmp_path / "raw"),
+        freshness_days=0, fetcher=fetcher)
+
+    assert calls["fhir"] == [["https://fhir.example.org/api"]]  # FHIR row only
+    # The MRJSON row reached the doc-crawl fetcher (byte-identical legacy path).
+    assert factory.connections[0].path == "/mr.json"
+
+
+# =========================================================================== #
+# WI-2: base derivation + /metadata probe URL
+# =========================================================================== #
+def test_derive_bare_base():
+    t = FhirTarget.derive(urls=["https://fhir.humana.com/api"])
+    assert t.base_url == "https://fhir.humana.com/api"
+    assert t.probe_url == "https://fhir.humana.com/api/metadata"
+    assert t.explicit_endpoints == {}
+
+
+def test_derive_metadata_suffixed():
+    u = "https://api-ahp-prd.safhir.io/v1/api/provider-directory/metadata"
+    t = FhirTarget.derive(urls=[u])
+    assert t.probe_url == u                       # probed as-is
+    assert t.base_url == "https://api-ahp-prd.safhir.io/v1/api/provider-directory"
+
+
+def test_derive_trailing_type_segment():
+    u = "https://us107.ir4.edifecscloud.com/lac/fhir/pd/R4/Practitioner"
+    t = FhirTarget.derive(urls=[u])
+    assert t.base_url == "https://us107.ir4.edifecscloud.com/lac/fhir/pd/R4"
+    assert t.probe_url == "https://us107.ir4.edifecscloud.com/lac/fhir/pd/R4/metadata"
+
+
+def test_derive_explicit_endpoints():
+    base = "https://apif1.aetna.com/fhir/v1/providerdirectorydata"
+    urls = [f"{base}/{seg}" for seg in
+            ["healthcareservice", "insuranceplan", "location", "organization",
+             "organizationaffiliation", "practitioner", "practitionerrole"]]
+    t = FhirTarget.derive(urls=urls)
+    assert t.base_url == base
+    assert t.probe_url == base + "/metadata"
+    assert set(t.explicit_endpoints) == set(PLAN_NET_TYPES)
+    assert t.explicit_endpoints["PractitionerRole"] == base + "/practitionerrole"
+
+
+def test_derive_document_is_probe_as_is():
+    u = "https://d17y0kd1bpes7q.cloudfront.net/cms-mpf/CY2027/H1722/index.json"
+    t = FhirTarget.derive(urls=[u])
+    assert t.probe_url == u
+    assert t.probe_is_document is True
+
+
+def test_derive_respects_custom_metadata_suffix():
+    t = FhirTarget.derive(urls=["https://x.org/api"], metadata_suffix="/fhir-metadata/")
+    assert t.probe_url == "https://x.org/api/fhir-metadata"
+
+
+# =========================================================================== #
+# WI-3: Plan-Net discriminator (pure, negative-tested, STRICT)
+# =========================================================================== #
+def test_discriminator_accepts_search_set():
+    v = PlanNetDiscriminator.classify(
+        capability_statement=json.loads(plannet_capability_bytes()))
+    assert v.is_plan_net is True
+    assert v.reason == "advertises-plannet-search-set"
+
+
+def test_discriminator_accepts_ig_citation():
+    v = PlanNetDiscriminator.classify(
+        capability_statement=json.loads(plannet_capability_via_ig_bytes()))
+    assert v.is_plan_net is True
+    assert v.reason == "cites-plannet-ig"
+
+
+def test_discriminator_rejects_clinical_types():
+    v = PlanNetDiscriminator.classify(
+        capability_statement=json.loads(clinical_capability_bytes()))
+    assert v.is_plan_net is False
+    assert v.reason.startswith("clinical-types:")
+
+
+def test_discriminator_rejects_oauth_only():
+    cs = json.loads(plannet_capability_bytes(security=oauth_security()))
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False
+    assert v.reason == "auth-required"
+
+
+def test_discriminator_negative_override_wins_over_positive():
+    """A single clinical type overrides BOTH positive signals (IG + full set)."""
+    cs = json.loads(plannet_capability_bytes(
+        instantiates=["http://hl7.org/fhir/us/davinci-pdex-plan-net"]))
+    cs["rest"][0]["resource"].append({"type": "Patient",
+                                      "interaction": [{"code": "search-type"}]})
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False
+    assert v.reason.startswith("clinical-types:")
+
+
+def test_discriminator_rejects_non_capabilitystatement():
+    v = PlanNetDiscriminator.classify(
+        capability_statement={"resourceType": "Bundle"})
+    assert v.is_plan_net is False
+    assert v.reason == "not-a-capabilitystatement"
+
+
+def test_discriminator_real_canary_is_not_plannet():
+    """AC: the REAL Humana canary CapabilityStatement is a clinical/authn server
+    and MUST be classified NOT Plan-Net (proves the heuristic on a live artifact)."""
+    cs = json.loads((FIXTURES / "humana_capabilitystatement.json").read_bytes())
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False
+    assert v.reason.startswith("clinical-types:")
+
+
+# =========================================================================== #
+# WI-2 AC: probe outcomes -> flag + skip, ZERO resource GETs, run continues
+# =========================================================================== #
+def test_probe_400_flags_and_skips(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [_resp(status=400, body=b"bad")])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1                 # only the probe, ZERO GETs
+    assert dq.rows[0]["reason_code"] == "metadata-4xx"
+
+
+def test_probe_non_json_flags_and_skips(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [_resp(body=b"<html>not json</html>")])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert len(factory.connections) == 1
+    assert dq.rows[0]["reason_code"] == "metadata-non-json"
+
+
+def test_probe_non_capabilitystatement_flags_and_skips(tmp_path):
+    body = json.dumps({"resourceType": "OperationOutcome"}).encode()
+    h, dq, out, factory = _harvester(tmp_path, [_resp(body=body)])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert len(factory.connections) == 1
+    assert dq.rows[0]["reason_code"] == "metadata-not-capabilitystatement"
+
+
+def test_probe_401_is_auth_gated(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [_resp(status=401, body=b"no")])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert dq.rows[0]["reason_code"] == "auth-gated"
+
+
+# =========================================================================== #
+# WI-3 AC (EICAR): a clinical CapabilityStatement BLOCKS -> zero resource GETs
+# =========================================================================== #
+def test_clinical_metadata_blocks_zero_resource_gets(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [_resp(clinical_capability_bytes())])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1                 # probe ONLY, no resource GET
+    assert dq.rows[0]["reason_code"] == "clinical"
+    # No page tree was written under the source.
+    assert not list((Path(out) / "fhir.example.org").rglob("*.json"))
+
+
+# =========================================================================== #
+# WI-4: resource enumeration (from metadata, and from an explicit row)
+# =========================================================================== #
+def test_enumerate_from_metadata_only_advertised_search(tmp_path):
+    """Only advertised(search) ∩ PLAN_NET_TYPES are queried; no GET for others."""
+    cs = _plannet_cs(["Practitioner", "Location"])
+    responses = [_resp(cs),
+                 _resp(searchset_page_bytes(entry_type="Location")),
+                 _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h, dq, out, factory = _harvester(tmp_path, responses)
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    base = Path(out) / "fhir.example.org" / "api"
+    assert (base / "Location" / "0001.json").exists()
+    assert (base / "Practitioner" / "0001.json").exists()
+    # No unadvertised type was fetched: exactly probe + 2 endpoints.
+    assert len(factory.connections) == 3
+
+
+def test_enumerate_from_explicit_row_is_authoritative(tmp_path):
+    base = "https://apif1.aetna.com/fhir/v1/providerdirectorydata"
+    urls = [f"{base}/{seg}" for seg in
+            ["healthcareservice", "insuranceplan", "location", "organization",
+             "organizationaffiliation", "practitioner", "practitionerrole"]]
+    # probe (Plan-Net CS) + 7 explicit endpoint pages (each single page, no next).
+    responses = [_resp(plannet_capability_bytes())] + [
+        _resp(searchset_page_bytes(entry_type=rt)) for rt in sorted(PLAN_NET_TYPES)]
+    h, dq, out, factory = _harvester(tmp_path, responses)
+    h.harvest_row(urls=urls)
+    src = Path(out) / "apif1.aetna.com" / "fhir" / "v1" / "providerdirectorydata"
+    for rt in PLAN_NET_TYPES:
+        assert (src / rt / "0001.json").exists(), rt
+    assert len(factory.connections) == 8                 # probe + 7 endpoints
+
+
+# =========================================================================== #
+# WI-5: safe Bundle pagination (same-host, cap, cycle, private-IP refuse)
+# =========================================================================== #
+def test_pagination_two_pages_both_stored_and_split(tmp_path):
+    cs = _plannet_cs(["Practitioner"])
+    p1 = searchset_page_bytes(next_url="https://fhir.example.org/api/Practitioner?page=2",
+                              npi=VALID_NPI)
+    p2 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(tmp_path, [_resp(cs), _resp(p1), _resp(p2)])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and (prac / "0002.json").exists()
+    assert len(factory.connections) == 3                 # probe + 2 pages
+
+    # Step 30 splits BOTH pages' entries (2 Practitioner resources).
+    split = tmp_path / "split"
+    SplitOrchestrator.run(raw_root=out, split_backend=LocalDirBackend(root=str(split)),
+                          lineage_rel_path="data_lineage.csv", sample_every_n=500)
+    prac_split = list(split.rglob("fhir-plannet/Practitioner/*.json"))
+    assert len(prac_split) == 2
+
+
+def test_pagination_off_host_next_refused(tmp_path):
+    cs = _plannet_cs(["Practitioner"])
+    p1 = searchset_page_bytes(next_url="https://evil.other/steal?page=2", npi=VALID_NPI)
+    off = searchset_page_bytes(entry_type="Practitioner")   # must NOT be fetched
+    h, dq, out, factory = _harvester(tmp_path, [_resp(cs), _resp(p1), _resp(off)])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists()
+    assert not (prac / "0002.json").exists()
+    assert len(factory.connections) == 2                 # probe + p1 only; off-host NOT fetched
+    assert any(r["reason_code"] == "pagination-off-host" for r in dq.rows)
+
+
+def test_pagination_private_ip_next_refused(tmp_path):
+    """With same-host disabled, an off-host next that resolves to a PRIVATE IP is
+    still refused by the hardened fetcher's SSRF guard (never fetched)."""
+    cs = _plannet_cs(["Practitioner"])
+    p1 = searchset_page_bytes(next_url="https://internal.evil/p2", npi=VALID_NPI)
+    private = searchset_page_bytes(entry_type="Practitioner")   # must NOT be fetched
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(private)],
+        resolver_map={"internal.evil": "127.0.0.1"},
+        config=FhirConfig(same_host=False))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and not (prac / "0002.json").exists()
+    assert len(factory.connections) == 2                 # SSRF refusal before a socket to p2
+    assert any(r["reason_code"] == "pagination-error" for r in dq.rows)
+
+
+def test_pagination_cycle_terminates(tmp_path):
+    cs = _plannet_cs(["Practitioner"])
+    self_url = "https://fhir.example.org/api/Practitioner"
+    p1 = searchset_page_bytes(next_url=self_url, npi=VALID_NPI)  # next -> itself
+    h, dq, out, factory = _harvester(tmp_path, [_resp(cs), _resp(p1)])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and not (prac / "0002.json").exists()
+    assert len(factory.connections) == 2
+    assert any(r["reason_code"] == "pagination-cycle" for r in dq.rows)
+
+
+def test_pagination_cap_terminates(tmp_path):
+    cs = _plannet_cs(["Practitioner"])
+    ep = "https://fhir.example.org/api/Practitioner"
+    p1 = searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)], config=FhirConfig(max_pages=2))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and (prac / "0002.json").exists()
+    assert not (prac / "0003.json").exists()
+    assert len(factory.connections) == 3                 # probe + p1 + p2, capped before p3
+    assert any(r["reason_code"] == "pagination-cap" for r in dq.rows)
+
+
+# =========================================================================== #
+# WI-6: deterministic layout + manifest; Step 20 classifies; re-run byte-stable
+# =========================================================================== #
+def _plannet_single_page_responses():
+    return [_resp(_plannet_cs(["Practitioner"])),
+            _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+
+
+def test_manifest_layout_and_step20_classifies(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, _plannet_single_page_responses())
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    page = Path(out) / "fhir.example.org" / "api" / "Practitioner" / "0001.json"
+    assert page.exists()
+
+    manifest = Path(out) / "_harvest" / "fhir.example.org__api.json"
+    assert manifest.exists()
+    m = json.loads(manifest.read_bytes())
+    assert m["host"] == "fhir.example.org" and m["base_path"] == "api"
+    f0 = m["files"][0]
+    assert set(f0) == {"request_url", "resource_type", "page_index", "sha256",
+                       "num_bytes", "next_followed"}
+    assert f0["resource_type"] == "Practitioner" and f0["page_index"] == 1
+    assert f0["next_followed"] is False
+
+    # Step 20 classifies the page fhir-plannet and does NOT see _harvest/.
+    split = tmp_path / "split"
+    counts = ClassifyOrchestrator.run(
+        raw_root=out, split_backend=LocalDirBackend(root=str(split)),
+        report_rel_path="classification.csv", sample_every_n=500)
+    assert counts["fhir-plannet"] == 1
+    rows = list(csv.DictReader((split / "classification.csv").open()))
+    assert len(rows) == 1                                 # manifest excluded
+
+
+def test_manifest_byte_stable_on_rerun(tmp_path):
+    out = str(tmp_path / "raw")
+    h1, _, _, _ = _harvester(tmp_path, _plannet_single_page_responses(), out=out)
+    h1.harvest_row(urls=["https://fhir.example.org/api"])
+    first = (Path(out) / "_harvest" / "fhir.example.org__api.json").read_bytes()
+    h2, _, _, _ = _harvester(tmp_path, _plannet_single_page_responses(), out=out)
+    h2.harvest_row(urls=["https://fhir.example.org/api"])
+    second = (Path(out) / "_harvest" / "fhir.example.org__api.json").read_bytes()
+    assert first == second                                # deterministic, no wall-clock
+
+
+def test_iter_mirror_files_skips_harvest_dir(tmp_path):
+    root = tmp_path / "raw"
+    (root / "host" / "api" / "Practitioner").mkdir(parents=True)
+    (root / "host" / "api" / "Practitioner" / "0001.json").write_bytes(b"{}")
+    (root / "_harvest").mkdir()
+    (root / "_harvest" / "host__api.json").write_bytes(b"{}")
+    (root / "_harvest" / "data_quality_report.csv").write_bytes(b"url\n")
+    files = [str(p.relative_to(root)) for p in iter_mirror_files(raw_root=str(root))]
+    assert files == ["host/api/Practitioner/0001.json"]
+
+
+# =========================================================================== #
+# WI-7: idempotent per-source harvest (freshness skip + scoped replace)
+# =========================================================================== #
+def test_fresh_source_is_skipped_without_fetch(tmp_path):
+    h, dq, out, factory = _harvester(
+        tmp_path, [], freshness_days=1)   # no responses queued -> no fetch may happen
+    # Pre-write a fresh manifest for the source.
+    man = Path(out) / "_harvest" / "fhir.example.org__api.json"
+    man.parent.mkdir(parents=True, exist_ok=True)
+    man.write_text(json.dumps({"files": []}))
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 0                 # whole source skipped
+
+
+def test_reharvest_replaces_shrinking_page_set_no_collateral(tmp_path):
+    out = str(tmp_path / "raw")
+    src = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+
+    # A neighbouring doc-crawl file on the SAME host must survive the scoped delete.
+    neighbour = Path(out) / "fhir.example.org" / "other" / "keep.json"
+    neighbour.parent.mkdir(parents=True, exist_ok=True)
+    neighbour.write_bytes(b'{"keep": true}')
+
+    # Run 1: three Practitioner pages.
+    ep = "https://fhir.example.org/api/Practitioner"
+    r1 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)),
+          _resp(searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI)),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h1, _, _, _ = _harvester(tmp_path, r1, out=out)
+    h1.harvest_row(urls=["https://fhir.example.org/api"])
+    assert {p.name for p in src.glob("*.json")} == {"0001.json", "0002.json", "0003.json"}
+
+    # Run 2 (not fresh): a single Practitioner page must REPLACE the set.
+    r2 = _plannet_single_page_responses()
+    h2, _, _, _ = _harvester(tmp_path, r2, out=out)
+    h2.harvest_row(urls=["https://fhir.example.org/api"])
+    assert {p.name for p in src.glob("*.json")} == {"0001.json"}   # 2 & 3 gone
+    assert neighbour.exists()                                       # no collateral
+
+
+# =========================================================================== #
+# NEW deliverable: payer data-quality report (URLs + reason codes, no PII)
+# =========================================================================== #
+def test_data_quality_report_written_and_idempotent(tmp_path):
+    dq = DataQualityReport()
+    dq.add(url="https://fhir.humana.com/api",
+           probe_url="https://fhir.humana.com/api/metadata",
+           reason_code="clinical", detail="clinical-types:Patient")
+    out = str(tmp_path / "raw")
+    p1 = dq.write(output_dir=out)
+    assert p1 == Path(out) / "_harvest" / "data_quality_report.csv"
+    first = p1.read_bytes()
+    # Re-writing the SAME accumulated rows is byte-stable (single-writer, truncate).
+    assert dq.write(output_dir=out).read_bytes() == first
+
+    rows = list(csv.DictReader(p1.open()))
+    assert rows[0]["url"] == "https://fhir.humana.com/api"
+    assert rows[0]["reason_code"] == "clinical"
+    # No PII columns -- URLs + reason codes only.
+    assert set(rows[0]) == {"url", "probe_url", "reason_code", "detail"}
+
+
+def test_clean_run_writes_no_report(tmp_path):
+    dq = DataQualityReport()
+    out = str(tmp_path / "raw")
+    assert dq.write(output_dir=out) is None
+    assert not (Path(out) / "_harvest" / "data_quality_report.csv").exists()
+
+
+def test_clean_run_removes_stale_report(tmp_path):
+    """D1: a clean re-run (zero flagged rows) must UNLINK a stale report left by a
+    prior run, not leave a now-false file on disk."""
+    out = str(tmp_path / "raw")
+    stale = Path(out) / "_harvest" / "data_quality_report.csv"
+    stale.parent.mkdir(parents=True, exist_ok=True)
+    stale.write_text("url,probe_url,reason_code,detail\nhttps://old/,,clinical,old\n")
+    assert stale.exists()                                 # pre-seeded stale report
+
+    dq = DataQualityReport()                              # zero rows this run
+    assert dq.write(output_dir=out) is None
+    assert not stale.exists()                             # unlinked, no false report
+
+
+# =========================================================================== #
+# PO ruling: non-:443 FHIR base -> flag + skip (do NOT relax the :443 guard)
+# =========================================================================== #
+def test_non_443_base_flagged_and_skipped(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [])   # never fetched
+    deferred = h.harvest_row(urls=["https://data.healthlx.com:8004/LEONHEALTH/"])
+    assert deferred == []
+    assert len(factory.connections) == 0             # short-circuited before any fetch
+    assert dq.rows[0]["reason_code"] == "non-443-port"
+
+
+# =========================================================================== #
+# PO ruling: a mislabeled url-list/index document is handed to doc-crawl
+# =========================================================================== #
+def test_document_url_list_deferred_to_doccrawl(tmp_path):
+    h, dq, out, factory = _harvester(tmp_path, [_resp(index_bytes())])
+    deferred = h.harvest_row(
+        urls=["https://d17y0kd1bpes7q.cloudfront.net/cms-mpf/H1722/index.json"])
+    assert deferred == ["https://d17y0kd1bpes7q.cloudfront.net/cms-mpf/H1722/index.json"]
+    assert dq.rows == []                              # a deferral is NOT a quality failure
+
+
+def test_probe_bundle_stored_and_paginated(tmp_path):
+    """A 'FHIR JSON' document that serves a searchset Bundle is stored + paginated.
+    The probe fetch content-sniffs the Bundle, then pagination re-fetches the same
+    URL as page 1 (hence b1 is queued twice: once for the sniff, once as page 1)."""
+    b1 = searchset_page_bytes(
+        next_url="https://fhir.example.org/data.json?p=2", npi=VALID_NPI)
+    b2 = searchset_page_bytes(entry_type="Organization")
+    h, dq, out, factory = _harvester(tmp_path, [_resp(b1), _resp(b1), _resp(b2)])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/data.json"])
+    assert deferred == []
+    bundle_dir = Path(out) / "fhir.example.org" / "data.json" / "Bundle"
+    assert (bundle_dir / "0001.json").exists() and (bundle_dir / "0002.json").exists()
+
+
+# =========================================================================== #
+# Config knobs
+# =========================================================================== #
+def test_config_loader_reads_fhir_knobs(monkeypatch):
+    monkeypatch.setenv("MAX_FHIR_PAGES_PER_RESOURCE", "42")
+    monkeypatch.setenv("FHIR_SAME_HOST_PAGINATION", "false")
+    monkeypatch.setenv("FHIR_METADATA_SUFFIX", "/fhir-meta")
+    monkeypatch.setenv("MAX_FHIR_PAGE_BYTES", "12345")
+    monkeypatch.setenv("MAX_FHIR_SOURCE_BYTES", "67890")
+    cfg = ConfigLoader.build_fhir_config()
+    assert cfg.max_pages == 42
+    assert cfg.same_host is False
+    assert cfg.metadata_suffix == "fhir-meta"
+    assert cfg.max_page_bytes == 12345          # F1 knob
+    assert cfg.max_source_bytes == 67890        # N4 knob
+
+
+def test_config_loader_fhir_defaults(monkeypatch):
+    for k in ("MAX_FHIR_PAGES_PER_RESOURCE", "FHIR_SAME_HOST_PAGINATION",
+              "FHIR_METADATA_SUFFIX", "MAX_FHIR_PAGE_BYTES", "MAX_FHIR_SOURCE_BYTES"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = ConfigLoader.build_fhir_config()
+    # N4: the per-resource page cap default was lowered from 1000 to 200.
+    assert cfg.max_pages == 200 and cfg.same_host is True
+    assert cfg.metadata_suffix == "metadata"
+    assert cfg.max_page_bytes == 64 * 1024 * 1024          # F1 default 64 MiB
+    assert cfg.max_source_bytes == 2 * 1024 * 1024 * 1024  # N4 default 2 GiB
+
+
+# =========================================================================== #
+# SECURITY-REVIEW NEGATIVE TESTS (F1/F2/F3 + N1..N5)
+# Each proves a hardening control BLOCKS the hostile input, with ZERO live
+# egress -- driven entirely through the injected fake transport.
+# =========================================================================== #
+
+def _padded_searchset(*, pad: int, next_url=None):
+    """A valid searchset Bundle page inflated with a padding field so its encoded
+    size exceeds a chosen per-page byte cap (F1 oversize-page driver)."""
+    resource = {"resourceType": "Practitioner", "id": "practitioner-1",
+                "identifier": [{"system": "http://hl7.org/fhir/sid/us-npi",
+                                "value": VALID_NPI}],
+                "_pad": "x" * pad}
+    bundle = {"resourceType": "Bundle", "type": "searchset",
+              "entry": [{"resource": resource}],
+              "link": [{"relation": "self", "url": "https://x/self"}]}
+    if next_url:
+        bundle["link"].append({"relation": "next", "url": next_url})
+    return json.dumps(bundle).encode("utf-8")
+
+
+# --- F1: untrusted-JSON DoS -- the harvester's OWN smaller-capped fetcher ---- #
+def test_f1_oversize_page_rejected_source_flagged_run_continues(tmp_path):
+    """F1: a resource page larger than MAX_FHIR_PAGE_BYTES is rejected mid-stream by
+    the harvester's own smaller-capped fetcher (never reaching json.loads), the
+    source is flagged, the page is NOT stored, and the run continues."""
+    cs = _plannet_cs(["Practitioner"])          # small: passes the tiny cap
+    big = _padded_searchset(pad=200_000)        # ~200 KB >> the 4 KiB cap below
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(big)],
+        config=FhirConfig(max_page_bytes=4096))
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert deferred == []                        # run continues (no crash, no defer)
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert not (prac / "0001.json").exists()     # oversize page discarded, not stored
+    row = next(r for r in dq.rows if r["reason_code"] == "pagination-error")
+    assert "exceeds" in row["detail"]            # rejected by the byte cap, not decoded
+
+
+def test_f1_oversize_metadata_rejected_zero_resource_gets(tmp_path):
+    """F1 (probe path): an oversize /metadata body is rejected by the capped fetcher
+    before json.loads; the source is flagged and ZERO resource GETs are attempted."""
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(clinical_capability_bytes())],
+        config=FhirConfig(max_page_bytes=32))    # smaller than any real CS body
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1         # probe only; no resource GET
+    assert dq.rows[0]["reason_code"] == "metadata-oversize"
+
+
+def test_f1_frozen_module_cap_untouched():
+    """F1 invariant: the capped fetcher is a SECOND instance -- the base fetcher's
+    (frozen-module) max_download_bytes is never mutated by deriving the harvester."""
+    base = HardenedPayerFetcher(
+        resolver=make_resolver(),
+        connection_factory=FakeConnectionFactory([]),
+        max_download_bytes=512 * 1024 * 1024)
+    FhirHarvester(output_dir="/tmp/x", fetcher=base,
+                  config=FhirConfig(max_page_bytes=64 * 1024 * 1024),
+                  dq_report=DataQualityReport(), freshness_days=0)
+    assert base._max_download_bytes == 512 * 1024 * 1024   # base untouched
+    capped = FhirHarvester._capped_fetcher(base=base, max_bytes=64 * 1024 * 1024)
+    assert capped._max_download_bytes == 64 * 1024 * 1024
+    assert capped is not base
+
+
+# --- F2: same-host pin on the RESOLVED final URL (probe AND pagination) ------ #
+def test_f2_probe_redirects_off_host_refused(tmp_path):
+    """F2: a same-host /metadata probe that 30x-redirects OFF-host is refused on the
+    resolved final URL and flagged -- the redirected body is not used, ZERO
+    resource GETs happen."""
+    redirect = FakeResponse(status=302,
+                            headers={"Location": "https://evil.other/meta"}, body=b"")
+    h, dq, out, factory = _harvester(
+        tmp_path, [redirect, _resp(_plannet_cs(["Practitioner"]))])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert deferred == []
+    assert len(factory.connections) == 2         # 302 + off-host body; no resource GET
+    assert not list((Path(out) / "fhir.example.org").rglob("*.json"))
+    assert dq.rows[0]["reason_code"] == "metadata-off-host-redirect"
+
+
+def test_f2_pagination_next_redirects_off_host_discarded(tmp_path):
+    """F2: a SAME-host `next` string whose fetch 30x-redirects off-host is discarded
+    on the resolved final URL (wrong provenance) -- the page is deleted, the source
+    flagged, pagination stops."""
+    cs = _plannet_cs(["Practitioner"])
+    ep = "https://fhir.example.org/api/Practitioner"
+    p1 = searchset_page_bytes(next_url=ep + "?page=2", npi=VALID_NPI)  # same-host next
+    redirect = FakeResponse(status=302,
+                            headers={"Location": "https://evil.other/p2"}, body=b"")
+    off_body = searchset_page_bytes(entry_type="Practitioner")        # off-host landing
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), redirect, _resp(off_body)])
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists()          # page 1 (same-host) kept
+    assert not (prac / "0002.json").exists()       # off-host-redirected page discarded
+    assert len(factory.connections) == 4           # probe + p1 + (302 + off-host body)
+    assert any(r["reason_code"] == "pagination-off-host-redirect" for r in dq.rows)
+
+
+# --- F3: per-source blast-radius isolation ---------------------------------- #
+def test_f3_one_crashing_source_skipped_others_harvest(tmp_path, monkeypatch):
+    """F3: an UNCAUGHT error in one FHIR source is flagged 'harvest-error' and the
+    run continues -- the other FHIR source still harvests fully, and the report is
+    written (in the finally) recording the crashed source."""
+    bad = "https://bad.example.org/api"
+    good = "https://good.example.org/api"
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text(
+        "URL,Response Format\n"
+        f"{bad},FHIR JSON\n"
+        f"{good},FHIR JSON\n")
+
+    real = FhirHarvester.harvest_row
+
+    def _maybe_crash(self, *, urls):
+        if urls and "bad.example.org" in urls[0]:
+            raise RuntimeError("boom in source")   # simulate an unexpected crash
+        return real(self, urls=urls)
+
+    monkeypatch.setattr(FhirHarvester, "harvest_row", _maybe_crash)
+
+    # Only the GOOD source touches the transport: probe (CS) + 1 Practitioner page.
+    factory = FakeConnectionFactory(_plannet_single_page_responses())
+    fetcher = HardenedPayerFetcher(resolver=make_resolver(), connection_factory=factory)
+    out = str(tmp_path / "raw")
+    DownloadOrchestrator.run(csv_path=str(csv_path), output_dir=out,
+                             freshness_days=0, fetcher=fetcher)
+
+    # The good source harvested despite the bad one raising first.
+    assert (Path(out) / "good.example.org" / "api" / "Practitioner" / "0001.json").exists()
+    # The report survived the crash (written in the finally) and records the skip.
+    report = Path(out) / "_harvest" / "data_quality_report.csv"
+    rows = list(csv.DictReader(report.open()))
+    assert any(r["reason_code"] == "harvest-error" and "bad.example.org" in r["url"]
+               for r in rows)
+
+
+# --- N1: CSV formula-injection guard ---------------------------------------- #
+def test_n1_csv_formula_injection_neutralized(tmp_path):
+    """N1: report cells beginning with = + - @ are prefixed with a single quote so a
+    spreadsheet cannot execute a formula smuggled through a hostile URL/detail."""
+    dq = DataQualityReport()
+    dq.add(url="=cmd|'/c calc'!A1", probe_url="https://x/meta",
+           reason_code="not-plannet", detail="+HYPERLINK(0)")
+    dq.add(url="-2+3", probe_url="@SUM(1)", reason_code="not-plannet", detail="ok")
+    p = dq.write(output_dir=str(tmp_path / "raw"))
+
+    rows = list(csv.reader(p.open()))
+    assert rows[1][0].startswith("'=")            # url cell defused
+    assert rows[1][3].startswith("'+")            # detail cell defused
+    assert rows[2][0].startswith("'-")            # leading '-' defused
+    assert rows[2][1].startswith("'@")            # leading '@' defused
+
+
+# --- N2: log / CSV-row injection guard (CR/LF + control chars) -------------- #
+def test_n2_sanitize_log_strips_crlf_and_control_chars():
+    """N2: CR/LF and other control characters are stripped from a fetched-content-
+    derived string before it is logged, so it cannot forge a second log line."""
+    from step_10_download import _sanitize_log
+    clean = _sanitize_log("https://evil/\r\nFAKE 500 ERROR\x00\x1b[31m")
+    assert "\r" not in clean and "\n" not in clean and "\x00" not in clean
+    assert clean == "https://evil/FAKE 500 ERROR[31m"
+
+
+def test_n2_report_cell_newlines_stripped_no_row_injection(tmp_path):
+    """N2 (CSV): a newline smuggled into a URL must not split the report into extra
+    rows -- control chars are stripped so header + one data row remain exactly."""
+    dq = DataQualityReport()
+    dq.add(url="https://x/\r\ninjected,row,cells", probe_url="",
+           reason_code="not-plannet", detail="d")
+    p = dq.write(output_dir=str(tmp_path / "raw"))
+    rows = list(csv.reader(p.open()))
+    assert len(rows) == 2                          # header + exactly ONE data row
+    assert "\n" not in rows[1][0] and "\r" not in rows[1][0]
+
+
+# --- N3: Step-20 recursion/depth bound on attacker-influenced stored pages --- #
+def test_n3_collect_strings_depth_bounded():
+    """N3: _collect_strings ignores leaves deeper than the depth bound rather than
+    risking a native RecursionError on a hostile deeply-nested stored page."""
+    from step_20_classify import _collect_strings, _MAX_JSON_DEPTH
+    node = {"url": "https://shallow/"}
+    deep = node
+    for _ in range(_MAX_JSON_DEPTH + 50):
+        child = {}
+        deep["next"] = child
+        deep = child
+    deep["deepest"] = "https://too-deep/leaf"     # ONLY at the very bottom
+
+    out: list = []
+    _collect_strings(node, out)                    # must not raise
+    assert "https://shallow/" in out               # shallow leaf collected
+    assert "https://too-deep/leaf" not in out      # beyond the bound -> ignored
+
+
+def test_n3_deeply_nested_json_classified_other_not_crash():
+    """N3: a deeply-nested stored page (RecursionError from json.loads, or bounded
+    collection) is classified 'other' rather than crashing Step 20."""
+    from step_20_classify import _analyze
+    data = (b'{"a":' * 4000) + b'1' + (b'}' * 4000)
+    assert _analyze(data=data)["classification"] == "other"
+
+
+# --- N4: per-source cumulative byte budget ---------------------------------- #
+def test_n4_source_byte_budget_stops_and_flags(tmp_path):
+    """N4: once a source's cumulative stored bytes exceed MAX_FHIR_SOURCE_BYTES,
+    harvest of that source stops and is flagged -- the next page is never fetched."""
+    cs = _plannet_cs(["Practitioner"])
+    ep = "https://fhir.example.org/api/Practitioner"
+    p1 = searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI)  # must NOT be fetched
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)],
+        config=FhirConfig(max_source_bytes=10))    # tiny: page 1 blows the budget
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists()            # first page kept (within per-page cap)
+    assert not (prac / "0002.json").exists()         # budget exhausted -> stopped
+    assert len(factory.connections) == 2             # probe + p1 only; p2 never fetched
+    assert any(r["reason_code"] == "source-byte-budget" for r in dq.rows)
+
+
+# --- N5: widened clinical denylist + oauth-uris / unrecognized security ------ #
+@pytest.mark.parametrize("clinical_type",
+                         ["Claim", "ClaimResponse", "Encounter",
+                          "Procedure", "DiagnosticReport"])
+def test_n5_discriminator_rejects_widened_clinical_types(clinical_type):
+    """N5: each newly-added clinical/claims type is a negative override even with a
+    Plan-Net IG citation present."""
+    cs = json.loads(plannet_capability_bytes(
+        types=list(PLAN_NET_7) + [clinical_type], instantiates=_IG))
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False
+    assert v.reason.startswith("clinical-types:") and clinical_type in v.reason
+
+
+def test_n5_discriminator_rejects_oauth_uris_extension():
+    """N5: a SMART `oauth-uris` security EXTENSION (no service.coding) is treated as
+    auth-required."""
+    cs = json.loads(plannet_capability_bytes(security=oauth_uris_security()))
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False and v.reason == "auth-required"
+
+
+def test_n5_discriminator_rejects_unrecognized_security_service():
+    """N5: an unrecognized (non-open) security.service code -- e.g. HTTP Basic -- is
+    treated as auth-required, not silently allowed."""
+    cs = json.loads(plannet_capability_bytes(security=basic_auth_security()))
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is False and v.reason == "auth-required"
+
+
+def test_n5_discriminator_allows_cors_only_security():
+    """N5 (no over-block): an explicitly-open code (CORS) is NOT an auth signal, so a
+    public directory advertising only CORS still passes."""
+    cs = json.loads(plannet_capability_bytes(security=cors_only_security()))
+    v = PlanNetDiscriminator.classify(capability_statement=cs)
+    assert v.is_plan_net is True
+
+
+def test_n5_oauth_uris_metadata_blocks_zero_resource_gets(tmp_path):
+    """N5 (EICAR, end-to-end): an oauth-uris-only CapabilityStatement blocks the
+    whole source -- probe ONLY, zero resource GETs, flagged auth-gated."""
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(plannet_capability_bytes(security=oauth_uris_security()))])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1            # probe only; no resource GET
+    assert dq.rows[0]["reason_code"] == "auth-gated"
+    assert not list((Path(out) / "fhir.example.org").rglob("*.json"))
+
+
+def test_n5_widened_clinical_metadata_blocks_zero_resource_gets(tmp_path):
+    """N5 (EICAR, end-to-end): a widened-clinical (Claim) CapabilityStatement blocks
+    the whole source -- probe ONLY, zero resource GETs, flagged clinical."""
+    cs = plannet_capability_bytes(types=list(PLAN_NET_7) + ["Claim"], instantiates=_IG)
+    h, dq, out, factory = _harvester(tmp_path, [_resp(cs)])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1            # probe only; no resource GET
+    assert dq.rows[0]["reason_code"] == "clinical"
+    assert not list((Path(out) / "fhir.example.org").rglob("*.json"))
