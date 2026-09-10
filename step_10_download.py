@@ -12,6 +12,7 @@ Uses a modular design with static methods for maintainability and testability.
 
 import argparse
 import csv
+import hashlib
 import json
 import logging
 import re
@@ -22,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, List, Set, Tuple, Optional, Any
-from urllib.parse import urlparse, urljoin, urlunparse
+from urllib.parse import urlparse, urljoin, urlunparse, parse_qsl, urlencode
 
 from dotenv import load_dotenv
 import os
@@ -33,6 +34,7 @@ import os
 # public IP. See hardened_fetch_payer.py.
 from hardened_fetch_payer import (
     HardenedPayerFetcher, FetchError, UnsafeTargetError, OversizeError,
+    UnreachableError, TransientError,
 )
 from storage import make_backend
 # The 7 Da Vinci PDex Plan-Net resource types are the single source of truth in
@@ -60,6 +62,16 @@ CLINICAL_RESOURCE_TYPES = frozenset({
 # SMART/OAuth `oauth-uris` security extension, or oauth/smart in the service text
 # is treated as auth-required (N5, consistent with the PO's STRICT-skip ruling).
 _SECURITY_OPEN_CODES = frozenset({"cors"})
+
+# DQ reason codes that are INFORMATIONAL/recovered -- the harvest hit them but
+# continued and SUCCEEDED (not a terminal failure like the pagination-* / byte-
+# budget guards). On resume these must be REPLAYED for an IN-PROGRESS resource: a
+# SIGKILL bypasses the run's `finally` DQ write and `_paginate` snapshots `dq_start`
+# fresh, so a row emitted before the resume cursor (e.g. a page-1
+# count-unsupported-fell-back) is otherwise dropped -> the resumed report would
+# diverge from an uninterrupted one. `_paginate` never re-emits these itself, so
+# replaying them cannot double-count the terminal row it does re-emit.
+_RECOVERED_DQ_CODES = frozenset({"count-unsupported-fell-back"})
 
 
 # --------------------------------------------------------------------------- #
@@ -100,6 +112,16 @@ class FhirConfig:
     max_source_bytes: MAX_FHIR_SOURCE_BYTES -- cumulative byte budget across ALL
                      of one source's resource endpoints; harvest of that source
                      stops + flags once exceeded (disk-exhaustion guard, N4).
+    page_count:      FHIR_PAGE_COUNT -- `_count` page-size HINT seeded into the
+                     INITIAL query of each resource endpoint (WI-A2) so servers
+                     return larger pages and the harvest needs far fewer round
+                     trips. <=0 disables seeding; it is a hint bounded by max_pages
+                     + max_source_bytes and is NEVER added to a server `next`.
+    resume:          FHIR_RESUME -- resume an interrupted harvest from a per-source
+                     checkpoint sidecar instead of restarting page 1 (WI-A5/A6).
+    checkpoint_every_pages: FHIR_CHECKPOINT_EVERY_PAGES -- flush the resume
+                     checkpoint every N stored pages during a long pagination chain
+                     (<=0 flushes only at each resource's completion).
     """
 
     max_pages: int = 200
@@ -107,6 +129,9 @@ class FhirConfig:
     metadata_suffix: str = "metadata"
     max_page_bytes: int = 64 * 1024 * 1024        # 64 MiB
     max_source_bytes: int = 2 * 1024 * 1024 * 1024  # 2 GiB
+    page_count: int = 1000
+    resume: bool = True
+    checkpoint_every_pages: int = 25
 
 
 class ConfigLoader:
@@ -175,6 +200,7 @@ class ConfigLoader:
         """Construct the FHIR Plan-Net harvester config from .env (safe defaults)."""
         same_host = os.getenv('FHIR_SAME_HOST_PAGINATION', 'true').strip().lower()
         suffix = os.getenv('FHIR_METADATA_SUFFIX', '/metadata').strip().strip('/')
+        resume = os.getenv('FHIR_RESUME', 'true').strip().lower()
         return FhirConfig(
             max_pages=ConfigLoader._get_int('MAX_FHIR_PAGES_PER_RESOURCE', 200),
             same_host=same_host not in ('false', '0', 'no', 'off'),
@@ -182,6 +208,10 @@ class ConfigLoader:
             max_page_bytes=ConfigLoader._get_int('MAX_FHIR_PAGE_BYTES', 64 * 1024 * 1024),
             max_source_bytes=ConfigLoader._get_int(
                 'MAX_FHIR_SOURCE_BYTES', 2 * 1024 * 1024 * 1024),
+            page_count=ConfigLoader._get_int('FHIR_PAGE_COUNT', 1000),
+            resume=resume not in ('false', '0', 'no', 'off'),
+            checkpoint_every_pages=ConfigLoader._get_int(
+                'FHIR_CHECKPOINT_EVERY_PAGES', 25),
         )
 
     @staticmethod
@@ -974,6 +1004,116 @@ class DataQualityReport:
         return path
 
 
+@dataclass
+class _HarvestCheckpoint:
+    """Per-source resume sidecar (WI-A4). Records, per resource type, how far a
+    pagination chain got so an OS-killed harvest resumes at page K+1 instead of
+    restarting page 1. It lives under the reserved `_harvest/_checkpoint/` dir
+    (excluded by iter_mirror_files, gitignored under the raw root) and holds NO PII
+    -- URLs, page indices, sha256/byte counts only. Content carries NO wall-clock:
+    freshness is judged by the file's mtime (FileSystemManager.is_file_fresh reusing
+    DOWNLOAD_FRESHNESS_DAYS), so a load->save round-trip is byte-stable.
+
+    Schema:
+      { base_url, fingerprint, consumed_bytes: int, endpoints: {rt: url},
+        progress: {rt: {done: bool, last_page_index: int,
+                        next_url: str|null, files: [<6-key page record>...],
+                        dq_rows: [<data-quality row>...]}} }
+
+    `consumed_bytes` (the cumulative source bytes charged so far) and each
+    resource's `dq_rows` (the exact rows DataQualityReport.add stored while that
+    resource paginated) are the cross-invocation accounting state a resume must
+    restore: without them a SIGKILL (which bypasses the run's `finally` DQ write)
+    would drop a done resource's DQ row and reset the byte budget, so a resumed
+    run would diverge from an uninterrupted one. Both keys are additive: a
+    checkpoint written before this schema loads with consumed_bytes=0 and each
+    resource's dq_rows=[] (no crash), reproducing the prior behavior.
+    """
+
+    path: Path
+    base_url: str
+    fingerprint: str
+    endpoints: Dict[str, str]
+    progress: Dict[str, dict] = field(default_factory=dict)
+    consumed_bytes: int = 0
+
+    @staticmethod
+    def compute_fingerprint(*, endpoints: Dict[str, str], page_count: int) -> str:
+        """sha256 over the sorted endpoint set AND the page_count seed. A change to
+        either (e.g. a re-classification that alters the endpoints, or a new
+        FHIR_PAGE_COUNT) mismatches the checkpoint -> the source restarts fresh."""
+        payload = json.dumps(
+            {"endpoints": sorted(endpoints.items()), "page_count": int(page_count)},
+            sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    @classmethod
+    def load(cls, *, path: Path) -> Optional["_HarvestCheckpoint"]:
+        """Load a checkpoint, or return None on a missing / unreadable / corrupt /
+        schema-incomplete file (never raises -- a bad checkpoint just means 'no
+        resume', i.e. a fresh restart)."""
+        path = Path(path)
+        try:
+            data = json.loads(path.read_bytes())
+        except (OSError, json.JSONDecodeError, ValueError, RecursionError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        try:
+            return cls(
+                path=path,
+                base_url=data["base_url"],
+                fingerprint=data["fingerprint"],
+                endpoints=dict(data.get("endpoints") or {}),
+                progress=dict(data.get("progress") or {}),
+                # Additive accounting state: a pre-schema checkpoint has no
+                # consumed_bytes -> treat as 0 (never raise).
+                consumed_bytes=int(data.get("consumed_bytes") or 0),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def record(self, *, resource_type: str, done: bool, last_page_index: int,
+               next_url: Optional[str], files: List[dict],
+               dq_rows: Optional[List[dict]] = None) -> None:
+        self.progress[resource_type] = {
+            "done": bool(done),
+            "last_page_index": int(last_page_index),
+            "next_url": next_url,
+            "files": [dict(f) for f in files],
+            # The DQ rows this resource emitted (URL + reason_code + detail; NO
+            # PII). Persisted so a done+skipped resource can REPLAY its rows on
+            # resume -- a SIGKILL never lets the run's `finally` DQ write happen.
+            "dq_rows": [dict(r) for r in (dq_rows or [])],
+        }
+
+    def _to_dict(self) -> dict:
+        return {
+            "base_url": self.base_url,
+            "fingerprint": self.fingerprint,
+            "consumed_bytes": int(self.consumed_bytes),
+            "endpoints": self.endpoints,
+            "progress": self.progress,
+        }
+
+    def save(self) -> None:
+        """Atomically persist (tmp write + os.replace) so a mid-write failure leaves
+        the prior checkpoint intact; a clean write leaves the new one. Deterministic
+        (sorted keys, no wall-clock) for a byte-stable round-trip."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(self._to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+    def delete(self) -> None:
+        """Remove the checkpoint (ignore an already-absent file)."""
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            pass
+
+
 class FhirHarvester:
     """FHIR Plan-Net harvest mode (WI-2..WI-7).
 
@@ -1048,11 +1188,18 @@ class FhirHarvester:
                          reason_code="non-443-port", detail=f"port {probe_port}")
             return []
 
-        # WI-7 freshness: skip the whole source if its manifest is still fresh.
+        # WI-7 freshness: skip the whole source if its manifest is still fresh. A
+        # fresh manifest means a prior harvest completed, so any leftover checkpoint
+        # is a stray -- unlink the sidecar FILE only (the pages are valid, referenced
+        # by the manifest; never scoped-delete them here).
         manifest_path = self._manifest_path(base_url=target.base_url)
         if FileSystemManager.is_file_fresh(
                 filepath=manifest_path, freshness_days=self._freshness_days):
             logging.info(f"FHIR source fresh, skipping: {target.base_url}")
+            try:
+                self._checkpoint_path(base_url=target.base_url).unlink()
+            except FileNotFoundError:
+                pass
             return []
 
         # Probe the CapabilityStatement (or document) via the hardened fetcher.
@@ -1162,30 +1309,118 @@ class FhirHarvester:
             logging.warning(
                 f"Not a public Plan-Net directory ({verdict.reason}); flag+skip, "
                 f"zero resource GETs: {target.base_url}")
+            # WI-A6: a re-classification (e.g. a source that now returns clinical /
+            # auth metadata) orphans any partial pages from a killed prior run --
+            # scoped-delete those endpoints + drop the stale checkpoint. Zero GETs.
+            self._cleanup_stale_checkpoint(base_url=target.base_url)
             self._dq.add(url=urls[0], probe_url=target.probe_url,
                          reason_code=reason_code, detail=verdict.reason)
             return []
 
         endpoints = self._enumerate(target=target, verdict=verdict)
         if not endpoints:
+            self._cleanup_stale_checkpoint(base_url=target.base_url)
             self._dq.add(url=urls[0], probe_url=target.probe_url,
                          reason_code="no-plannet-endpoints",
                          detail="no advertised Plan-Net search endpoints")
             return []
 
-        # WI-7: REPLACE this source's prior page set (scoped, proven-target delete
-        # confined to this source's subtree) before re-harvesting.
-        old_types = self._manifest_resource_types(base_url=target.base_url)
-        self._scoped_delete(base_url=target.base_url,
-                            resource_types=set(endpoints) | old_types)
+        return self._harvest_endpoints(target=target, endpoints=endpoints)
 
-        self._budget_left = self._config.max_source_bytes  # N4: per-source budget
+    def _harvest_endpoints(self, *, target: "FhirTarget",
+                           endpoints: Dict[str, str]) -> List[str]:
+        """Shared harvest core for the CapabilityStatement and Bundle paths (WI-A6):
+        resume-aware scoped-replace + per-resource pagination + manifest, driven by
+        a per-source checkpoint. On a matching, fresh checkpoint (and FHIR_RESUME on)
+        the source RESUMES (skip scoped-delete; truncate over-run pages; skip done
+        resources; continue in-progress; start not-yet-seen fresh). Otherwise it
+        restarts fresh (scoped-delete the union of the old-manifest types AND any
+        stale checkpoint's endpoints, then re-harvest from page 1). The checkpoint is
+        deleted on clean completion, AFTER the manifest is written."""
+        ckpt_path = self._checkpoint_path(base_url=target.base_url)
+        fingerprint = _HarvestCheckpoint.compute_fingerprint(
+            endpoints=endpoints, page_count=self._config.page_count)
+
+        checkpoint = None
+        resume = False
+        if self._config.resume and FileSystemManager.is_file_fresh(
+                filepath=ckpt_path, freshness_days=self._freshness_days):
+            loaded = _HarvestCheckpoint.load(path=ckpt_path)
+            if loaded is not None and loaded.fingerprint == fingerprint:
+                checkpoint = loaded
+                resume = True
+
+        if resume:
+            logging.info(f"FHIR harvest resuming from checkpoint: {target.base_url}")
+            # Skip the scoped-delete; drop only pages written past the last
+            # checkpointed page of each resource (partial pages from the interrupt).
+            for rt in endpoints:
+                self._truncate_resume_pages(
+                    base_url=target.base_url, resource_type=rt, checkpoint=checkpoint)
+        else:
+            # WI-7 fresh: REPLACE this source's prior page set (scoped, proven-target
+            # delete confined to this source's subtree), UNION-ing the old-manifest
+            # types with any stale checkpoint's endpoints so an interrupted prior run
+            # with a since-changed classification leaves no orphan pages.
+            old_types = self._manifest_resource_types(base_url=target.base_url)
+            stale = _HarvestCheckpoint.load(path=ckpt_path)
+            stale_types = set(stale.endpoints) if stale is not None else set()
+            self._scoped_delete(base_url=target.base_url,
+                                resource_types=set(endpoints) | old_types | stale_types)
+            checkpoint = _HarvestCheckpoint(
+                path=ckpt_path, base_url=target.base_url, fingerprint=fingerprint,
+                endpoints=dict(endpoints), progress={})
+            checkpoint.save()
+
+        # N4: per-source byte budget. On RESUME, carry over the bytes a prior
+        # (killed) run already charged so kill+resume respects the SAME ceiling an
+        # uninterrupted run would -- otherwise a fresh full budget lets a resumed
+        # run consume ~2x MAX_FHIR_SOURCE_BYTES and over-paginate a source that is
+        # over budget (manifest divergence).
+        self._budget_left = (
+            self._config.max_source_bytes - checkpoint.consumed_bytes
+            if resume else self._config.max_source_bytes)
         all_files: List[dict] = []
         for rt in sorted(endpoints):
+            prog = checkpoint.progress.get(rt) if resume else None
+            if resume and prog is not None:
+                if prog.get("done") or not prog.get("next_url"):
+                    # Completed in a prior run (or paginated to its end) -> keep its
+                    # recorded pages, no re-fetch.
+                    all_files.extend(prog.get("files") or [])
+                    # A SIGKILL bypasses the run's `finally` DQ write, so a done
+                    # resource's terminal DQ row (pagination-cap / byte-budget /
+                    # cycle / off-host / error) would vanish on resume. REPLAY the
+                    # rows the prior run persisted for this resource so the resumed
+                    # report matches an uninterrupted one. Only done+skipped
+                    # resources replay; an in-progress resource re-enters _paginate
+                    # below and re-emits its terminal row naturally (no double-count).
+                    for r in (prog.get("dq_rows") or []):
+                        self._dq.add(
+                            url=r.get("url", ""), probe_url=r.get("probe_url", ""),
+                            reason_code=r.get("reason_code", ""),
+                            detail=r.get("detail", ""))
+                    continue
+                # In-progress -> continue from the recorded cursor at page K+1.
+                # Pass the persisted DQ rows so _paginate can REPLAY this resource's
+                # recovered rows (emitted before the cursor); its terminal row is
+                # re-emitted by _paginate itself, so terminal rows are NOT replayed.
+                all_files.extend(self._paginate(
+                    resource_type=rt, endpoint_url=endpoints[rt],
+                    base_url=target.base_url,
+                    start_page_index=int(prog.get("last_page_index", 0)),
+                    start_next_url=prog.get("next_url"),
+                    resume_files=prog.get("files") or [],
+                    resume_dq_rows=prog.get("dq_rows") or [], checkpoint=checkpoint))
+                continue
+            # Fresh run, or a not-yet-seen resource on resume -> start at page 1.
             all_files.extend(self._paginate(
-                resource_type=rt, endpoint_url=endpoints[rt], base_url=target.base_url))
+                resource_type=rt, endpoint_url=endpoints[rt],
+                base_url=target.base_url, checkpoint=checkpoint))
+
         self._write_manifest(target=target, files=all_files,
                              response_format="FHIR JSON")
+        checkpoint.delete()  # clean completion -> the sidecar is no longer needed
         return []
 
     def _enumerate(self, *, target: "FhirTarget",
@@ -1202,25 +1437,99 @@ class FhirHarvester:
     # -- probe-is-a-Bundle path (PO content-sniff) ----------------------------
     def _harvest_bundle(self, *, target: "FhirTarget", urls: List[str]) -> List[str]:
         """The probe URL itself served a searchset/collection Bundle: store it and
-        follow its `next` (same-host, capped) as one 'Bundle' page set."""
-        old_types = self._manifest_resource_types(base_url=target.base_url)
-        self._scoped_delete(base_url=target.base_url,
-                            resource_types={"Bundle"} | old_types)
-        self._budget_left = self._config.max_source_bytes  # N4: per-source budget
-        files = self._paginate(resource_type="Bundle",
-                               endpoint_url=target.probe_url, base_url=target.base_url)
-        self._write_manifest(target=target, files=files, response_format="FHIR JSON")
-        return []
+        follow its `next` (same-host, capped) as one 'Bundle' page set. Shares the
+        resume-aware harvest core (WI-A6) via a single synthetic 'Bundle' endpoint."""
+        return self._harvest_endpoints(
+            target=target, endpoints={"Bundle": target.probe_url})
 
-    # -- safe Bundle pagination (WI-5/6) --------------------------------------
-    def _paginate(self, *, resource_type: str, endpoint_url: str,
-                  base_url: str) -> List[dict]:
+    # -- _count seeding (WI-A2) -----------------------------------------------
+    @staticmethod
+    def _seed_count(url: str, n: int) -> str:
+        """Merge a `_count=n` page-size HINT into a FRESH initial endpoint query.
+
+        Returns `url` UNCHANGED when: n<=0; the scheme is not http/https; the URL
+        already carries a `_count` (case-insensitive -- never clobber an operator's
+        value); or the merge would alter scheme/host/port (defensive post-check).
+        Existing query params and the fragment are preserved. This is applied ONLY
+        to the initial endpoint query -- a server-provided `next` cursor is followed
+        byte-for-byte and NEVER re-seeded."""
+        if n <= 0:
+            return url
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return url
+        params = parse_qsl(parsed.query, keep_blank_values=True)
+        if any(k.lower() == "_count" for k, _v in params):
+            return url
+        params.append(("_count", str(n)))
+        merged = urlunparse(parsed._replace(query=urlencode(params)))
+        check = urlparse(merged)
+        if check.scheme != parsed.scheme or check.netloc != parsed.netloc:
+            return url
+        return merged
+
+    # -- safe Bundle pagination (WI-5/6/A5) -----------------------------------
+    def _paginate(self, *, resource_type: str, endpoint_url: str, base_url: str,
+                  start_page_index: int = 0, start_next_url: Optional[str] = None,
+                  resume_files: Optional[List[dict]] = None,
+                  resume_dq_rows: Optional[List[dict]] = None,
+                  checkpoint: Optional["_HarvestCheckpoint"] = None) -> List[dict]:
         page_dir = self._page_dir(base_url=base_url, resource_type=resource_type)
+        # start_host is ALWAYS derived from the ORIGINAL endpoint_url (never the
+        # seeded/resumed url), so the same-host pin is unaffected by seeding/resume.
         start_host = urlparse(endpoint_url).hostname
-        files: List[dict] = []
         seen: Set[str] = set()
-        url = endpoint_url
-        page_idx = 0
+        # Snapshot the DQ report length on entry so, at each checkpoint save, we can
+        # persist EXACTLY the rows THIS resource emitted (self._dq.rows[dq_start:]).
+        dq_start = len(self._dq.rows)
+
+        if start_next_url is not None:
+            # WI-A5 resume: continue from the server-provided cursor, UN-seeded,
+            # numbering at K+1. The cycle-guard `seen` starts empty (a fresh chain).
+            # Replay this resource's INFORMATIONAL/recovered rows (e.g. a page-1
+            # count-unsupported-fell-back) that the killed run persisted BEFORE the
+            # resume cursor -- otherwise they drop (the SIGKILL skipped the `finally`
+            # DQ write and this run never re-emits them). They land AT/after dq_start,
+            # so a second kill of THIS run re-persists them (multi-kill safe); only
+            # recovered codes replay, so the terminal row the loop re-emits below is
+            # never double-counted.
+            for r in (resume_dq_rows or []):
+                if r.get("reason_code") in _RECOVERED_DQ_CODES:
+                    self._dq.add(
+                        url=r.get("url", ""), probe_url=r.get("probe_url", ""),
+                        reason_code=r.get("reason_code", ""),
+                        detail=r.get("detail", ""))
+            files: List[dict] = list(resume_files or [])
+            url: Optional[str] = start_next_url
+            page_idx = start_page_index
+            first_fresh = False
+            # N4 fail-closed on resume: if the carried-over byte budget is already
+            # exhausted, an uninterrupted run would have STOPPED at the page that
+            # crossed it (already stored in resume_files). Re-emit that terminal row
+            # and stop -- fetching another page would over-run the ceiling and
+            # diverge the manifest from an uninterrupted run.
+            if checkpoint is not None and self._budget_left <= 0:
+                crossed = files[-1]["request_url"] if files else endpoint_url
+                logging.warning(
+                    f"FHIR source byte budget ({self._config.max_source_bytes}) "
+                    f"already exhausted on resume at {resource_type} "
+                    f"{_sanitize_log(base_url)}; stopping")
+                self._dq.add(url=crossed, probe_url=endpoint_url,
+                             reason_code="source-byte-budget",
+                             detail=f"{resource_type} exceeded {self._config.max_source_bytes} bytes")
+                checkpoint.consumed_bytes = (
+                    self._config.max_source_bytes - self._budget_left)
+                checkpoint.record(resource_type=resource_type, done=True,
+                                  last_page_index=page_idx, next_url=None,
+                                  files=files, dq_rows=self._dq.rows[dq_start:])
+                checkpoint.save()
+                return files
+        else:
+            # WI-A2 fresh: seed `_count` into the initial endpoint query only.
+            files = []
+            url = self._seed_count(endpoint_url, self._config.page_count)
+            page_idx = 0
+            first_fresh = True
 
         while url:
             if page_idx >= self._config.max_pages:
@@ -1237,6 +1546,13 @@ class FhirHarvester:
                              reason_code="pagination-cycle", detail=resource_type)
                 break
             seen.add(url)
+            # WI-A2 cycle-guard alias: on the seeded first fetch, ALSO mark the bare
+            # endpoint_url as seen so a `next` pointing back at the un-seeded endpoint
+            # is still caught as a pagination cycle (the `in seen` check above runs
+            # BEFORE this add, so it never false-positives on the seeded url itself).
+            if first_fresh and url != endpoint_url:
+                seen.add(endpoint_url)
+            first_fresh = False
             # WI-5: refuse an off-host `next` STRING before fetching it.
             if self._config.same_host and urlparse(url).hostname != start_host:
                 logging.error(f"Refusing off-host FHIR next-link: {_sanitize_log(url)}")
@@ -1249,11 +1565,39 @@ class FhirHarvester:
             try:
                 result = self._fetch(url=url, dest=dest)
             except FetchError as e:
-                logging.error(f"FHIR page fetch failed: {_sanitize_log(url)} - {e}")
-                self._dq.add(url=url, probe_url=endpoint_url,
-                             reason_code="pagination-error", detail=str(e))
-                page_idx -= 1
-                break
+                # WI-A7: some hosts 400 on the `_count`-seeded INITIAL query that the
+                # pre-seed un-seeded path would have harvested. Retry the initial query
+                # ONCE, un-seeded, then continue on the server's own `next` cursors.
+                # Each guard clause is load-bearing: fresh chain only (never a resumed
+                # cursor), initial page only (makes "only once" structural), the seed
+                # actually applied (url != endpoint_url excludes page_count<=0 and the
+                # operator's own _count), and a 4xx-class PERMANENT failure only
+                # (UnreachableError but not its TransientError subclass, so 5xx/network
+                # stay on the fetcher's own retry/backoff; Oversize/SSRF are sibling
+                # FetchError types, excluded).
+                fell_back = False
+                if (start_next_url is None and page_idx == 1
+                        and url != endpoint_url
+                        and isinstance(e, UnreachableError)
+                        and not isinstance(e, TransientError)):
+                    logging.warning(
+                        f"FHIR initial _count query rejected ({e}); retrying "
+                        f"un-seeded: {_sanitize_log(endpoint_url)}")
+                    self._dq.add(url=url, probe_url=endpoint_url,
+                                 reason_code="count-unsupported-fell-back",
+                                 detail=str(e))
+                    url = endpoint_url
+                    try:
+                        result = self._fetch(url=url, dest=dest)
+                        fell_back = True
+                    except FetchError as e2:
+                        e = e2
+                if not fell_back:
+                    logging.error(f"FHIR page fetch failed: {_sanitize_log(url)} - {e}")
+                    self._dq.add(url=url, probe_url=endpoint_url,
+                                 reason_code="pagination-error", detail=str(e))
+                    page_idx -= 1
+                    break
 
             # F2: a same-host `next` STRING can still 30x-redirect off-host. The
             # fetcher re-validates each hop for SSRF but does not host-pin, so check
@@ -1290,9 +1634,26 @@ class FhirHarvester:
             DownloadOrchestrator._publish_raw(
                 raw_backend=self._raw_backend, filepath=dest, output_dir=self._output_dir)
 
-            # N4: charge this page against the per-source byte budget; stop (with
-            # the page kept -- it is already within the per-page cap) once exceeded.
+            # N4: charge this page against the per-source byte budget FIRST, so the
+            # checkpoint's persisted consumed_bytes reflects every stored page (a
+            # resume subtracts it from the fresh budget). The stop check stays below
+            # (the page is kept -- it is already within the per-page cap).
             self._budget_left -= result.num_bytes
+
+            # WI-A5: flush the resume checkpoint every N stored pages, recording this
+            # resource as in-progress (done=False) with the pending `next` cursor and
+            # the cumulative bytes charged so far, so an OS kill resumes at page K+1
+            # against the correct remaining budget. (<=0 disables periodic flushes;
+            # the on-exit save below still records the final state.)
+            every = self._config.checkpoint_every_pages
+            if checkpoint is not None and every > 0 and page_idx % every == 0:
+                checkpoint.consumed_bytes = (
+                    self._config.max_source_bytes - self._budget_left)
+                checkpoint.record(resource_type=resource_type, done=False,
+                                  last_page_index=page_idx, next_url=next_url,
+                                  files=files, dq_rows=self._dq.rows[dq_start:])
+                checkpoint.save()
+
             if self._budget_left <= 0:
                 logging.warning(
                     f"FHIR source byte budget ({self._config.max_source_bytes}) "
@@ -1302,6 +1663,18 @@ class FhirHarvester:
                              detail=f"{resource_type} exceeded {self._config.max_source_bytes} bytes")
                 break
             url = next_url
+
+        # WI-A5: on loop exit this resource is finished for this run (paginated to
+        # its end, or stopped by a terminal guard) -> record it done so a later
+        # resume skips it. A kill before this point leaves the last in-progress
+        # periodic save on disk instead, which resume continues.
+        if checkpoint is not None:
+            checkpoint.consumed_bytes = (
+                self._config.max_source_bytes - self._budget_left)
+            checkpoint.record(resource_type=resource_type, done=True,
+                              last_page_index=page_idx, next_url=None, files=files,
+                              dq_rows=self._dq.rows[dq_start:])
+            checkpoint.save()
 
         return files
 
@@ -1385,6 +1758,71 @@ class FhirHarvester:
                 continue
             if d.exists() and d.is_dir():
                 shutil.rmtree(d)
+
+    # -- resume checkpoint sidecar (WI-A4/A6) ---------------------------------
+    def _checkpoint_path(self, *, base_url: str) -> Path:
+        """`<output_dir>/_harvest/_checkpoint/<host>__<base-path>.json` -- the
+        per-source resume sidecar. Lives UNDER the reserved `_harvest/` tree, so it
+        is auto-excluded from the raw-mirror walk (Steps 20/30 never see it)."""
+        return (Path(self._output_dir) / "_harvest" / "_checkpoint"
+                / (self._safe_name(base_url=base_url) + ".json"))
+
+    def _truncate_resume_pages(self, *, base_url: str, resource_type: str,
+                               checkpoint: "_HarvestCheckpoint") -> None:
+        """On resume, drop any page files this resource wrote PAST its last
+        checkpointed page -- partials produced between the final periodic save and
+        the interrupt. Resume re-fetches from the recorded `next` cursor at page
+        K+1, so keeping stale higher-numbered pages would orphan them. Confined to
+        this source's own `<host>/<base-path>/<ResourceType>/` dir (same proven-
+        target guard as the scoped delete)."""
+        prog = checkpoint.progress.get(resource_type)
+        if prog is None:
+            return
+        files = prog.get("files") or []
+        recorded_max = max((int(f.get("page_index", 0)) for f in files), default=0)
+        if prog.get("done") or not prog.get("next_url"):
+            keep_through = recorded_max          # finished: keep every recorded page
+        else:
+            keep_through = int(prog.get("last_page_index", 0))
+        page_dir = self._page_dir(base_url=base_url, resource_type=resource_type)
+        root = Path(self._output_dir).resolve()
+        parsed = urlparse(base_url)
+        source_root = (Path(self._output_dir) / parsed.netloc).joinpath(
+            *[s for s in parsed.path.split('/') if s]).resolve()
+        dr = page_dir.resolve()
+        if not (dr == source_root or dr.is_relative_to(source_root)):
+            logging.error(f"Refusing resume-truncate outside source subtree: {page_dir}")
+            return
+        if not (dr == root or dr.is_relative_to(root)) or not page_dir.is_dir():
+            return
+        for p in page_dir.iterdir():
+            if p.suffix != ".json":
+                continue
+            try:
+                idx = int(p.stem)
+            except ValueError:
+                continue
+            if idx > keep_through:
+                try:
+                    p.unlink()
+                except FileNotFoundError:
+                    pass
+
+    def _cleanup_stale_checkpoint(self, *, base_url: str) -> None:
+        """A source that no longer classifies as a public Plan-Net directory (now
+        clinical/auth, or advertising no Plan-Net endpoints) may still have orphan
+        partial pages + a sidecar from a KILLED prior harvest. Scoped-delete exactly
+        that checkpoint's endpoint pages and drop the sidecar. Zero resource GETs; a
+        prior COMPLETE harvest (no checkpoint) is left untouched."""
+        ckpt_path = self._checkpoint_path(base_url=base_url)
+        stale = _HarvestCheckpoint.load(path=ckpt_path)
+        if stale is not None and stale.endpoints:
+            self._scoped_delete(base_url=base_url,
+                                resource_types=set(stale.endpoints))
+        try:
+            ckpt_path.unlink()
+        except FileNotFoundError:
+            pass
 
     def _write_manifest(self, *, target: "FhirTarget", files: List[dict],
                         response_format: str) -> Path:

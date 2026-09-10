@@ -16,6 +16,7 @@ import pytest
 from step_10_download import (
     ResponseFormat, URLParser, FhirTarget, PlanNetDiscriminator, FhirConfig,
     FhirHarvester, DataQualityReport, DownloadOrchestrator, ConfigLoader,
+    _HarvestCheckpoint,
 )
 from hardened_fetch_payer import HardenedPayerFetcher
 from storage import LocalDirBackend
@@ -52,12 +53,15 @@ def _resp(body=b"{}", status=200, headers=None):
 
 
 def _harvester(tmp_path, responses, *, resolver_map=None, config=None,
-               freshness_days=0, out=None):
+               freshness_days=0, out=None, fetch_max_retries=None):
     """Build a FhirHarvester over the fake transport; returns
-    (harvester, dq_report, output_dir, connection_factory)."""
+    (harvester, dq_report, output_dir, connection_factory). `fetch_max_retries=1`
+    makes a 5xx raise TransientError immediately (no backoff sleep)."""
     factory = FakeConnectionFactory(responses)
+    fetcher_kw = {} if fetch_max_retries is None else {"max_retries": fetch_max_retries}
     fetcher = HardenedPayerFetcher(
-        resolver=make_resolver(resolver_map or {}), connection_factory=factory)
+        resolver=make_resolver(resolver_map or {}), connection_factory=factory,
+        **fetcher_kw)
     dq = DataQualityReport()
     output_dir = str(out or (tmp_path / "raw"))
     h = FhirHarvester(
@@ -892,3 +896,683 @@ def test_n5_widened_clinical_metadata_blocks_zero_resource_gets(tmp_path):
     assert len(factory.connections) == 1            # probe only; no resource GET
     assert dq.rows[0]["reason_code"] == "clinical"
     assert not list((Path(out) / "fhir.example.org").rglob("*.json"))
+
+
+# =========================================================================== #
+# WI-A2 / WI-A7: `_count` seeding of the INITIAL endpoint query only.
+# The fake connection factory records each request's path (path?query), so a
+# seeded first page is provable, and a server-provided `next` cursor is provably
+# followed BYTE-FOR-BYTE (never re-seeded). Zero live egress.
+# =========================================================================== #
+def test_seed_count_unit_merges_preserves_and_guards():
+    """WI-A2 AC: `_seed_count` merges `_count` into a bare endpoint, preserves any
+    existing query + fragment, is a no-op for n<=0 / non-http / a pre-existing
+    (case-insensitive) `_count`, and never alters scheme/host."""
+    seed = FhirHarvester._seed_count
+    # Bare endpoint -> _count appended.
+    assert seed("https://h.org/api/Practitioner", 1000) == \
+        "https://h.org/api/Practitioner?_count=1000"
+    # Existing query preserved AND _count added.
+    merged = seed("https://h.org/api/Practitioner?_lastUpdated=2020-01-01", 500)
+    assert "_lastUpdated=2020-01-01" in merged and "_count=500" in merged
+    # Fragment preserved.
+    assert seed("https://h.org/api/Practitioner#frag", 10).endswith("#frag")
+    # n<=0 -> unchanged (knob disabled).
+    u = "https://h.org/api/Practitioner"
+    assert seed(u, 0) == u and seed(u, -5) == u
+    # Operator's own _count is NEVER clobbered (case-insensitive).
+    assert seed("https://h.org/api/Practitioner?_count=5", 1000) == \
+        "https://h.org/api/Practitioner?_count=5"
+    assert seed("https://h.org/api/Practitioner?_COUNT=5", 1000) == \
+        "https://h.org/api/Practitioner?_COUNT=5"
+    # Non-http scheme -> unchanged.
+    assert seed("ftp://h.org/x", 1000) == "ftp://h.org/x"
+
+
+def test_seed_applied_to_initial_page_only_not_to_next(tmp_path):
+    """WI-A2 AC (chokepoint): the FIRST endpoint fetch is seeded with `_count`; the
+    server-provided `next` cursor is followed unchanged (no re-seed)."""
+    cs = _plannet_cs(["Practitioner"])
+    p1 = searchset_page_bytes(
+        next_url="https://fhir.example.org/api/Practitioner?page=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)], config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    # connections: [0]=metadata probe, [1]=seeded page 1, [2]=next cursor un-seeded.
+    assert factory.connections[1].path == "/api/Practitioner?_count=1000"
+    assert factory.connections[2].path == "/api/Practitioner?page=2"
+
+
+def test_seed_disabled_when_page_count_zero(tmp_path):
+    """WI-A2 AC: FHIR_PAGE_COUNT<=0 disables seeding -- the initial query is bare
+    (today's exact behavior is reproduced)."""
+    cs = _plannet_cs(["Practitioner"])
+    p1 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1)], config=FhirConfig(page_count=0))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert factory.connections[1].path == "/api/Practitioner"   # no ?_count
+
+
+def test_seed_applies_to_bundle_probe_path(tmp_path):
+    """WI-A2 AC (no exemption): the `_harvest_bundle` probe_url path is seeded too --
+    the metadata sniff fetch is un-seeded, but its re-fetch as Bundle page 1 carries
+    `_count`."""
+    b1 = searchset_page_bytes(
+        next_url="https://fhir.example.org/data.json?p=2", npi=VALID_NPI)
+    b2 = searchset_page_bytes(entry_type="Organization")
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(b1), _resp(b1), _resp(b2)], config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/data.json"])
+    assert factory.connections[0].path == "/data.json"                 # probe sniff
+    assert factory.connections[1].path == "/data.json?_count=1000"     # seeded page 1
+    assert factory.connections[2].path == "/data.json?p=2"             # next un-seeded
+
+
+def test_seeded_cycle_guard_still_terminates(tmp_path):
+    """WI-A2: with seeding on, a `next` that points back at the BARE endpoint is
+    still caught by the cycle guard (the seeded url aliases the bare endpoint)."""
+    cs = _plannet_cs(["Practitioner"])
+    self_url = "https://fhir.example.org/api/Practitioner"          # bare, un-seeded
+    p1 = searchset_page_bytes(next_url=self_url, npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(p1)], config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and not (prac / "0002.json").exists()
+    assert len(factory.connections) == 2                           # probe + seeded p1 only
+    assert any(r["reason_code"] == "pagination-cycle" for r in dq.rows)
+
+
+def test_config_loader_reads_count_and_resume_knobs(monkeypatch):
+    """WI-A1/A3 AC: the three new knobs are read from the environment."""
+    monkeypatch.setenv("FHIR_PAGE_COUNT", "250")
+    monkeypatch.setenv("FHIR_RESUME", "false")
+    monkeypatch.setenv("FHIR_CHECKPOINT_EVERY_PAGES", "7")
+    cfg = ConfigLoader.build_fhir_config()
+    assert cfg.page_count == 250
+    assert cfg.resume is False
+    assert cfg.checkpoint_every_pages == 7
+
+
+def test_config_loader_count_and_resume_defaults(monkeypatch):
+    """WI-A1/A3 AC: defaults are page_count=1000, resume on, every=25 pages."""
+    for k in ("FHIR_PAGE_COUNT", "FHIR_RESUME", "FHIR_CHECKPOINT_EVERY_PAGES"):
+        monkeypatch.delenv(k, raising=False)
+    cfg = ConfigLoader.build_fhir_config()
+    assert cfg.page_count == 1000
+    assert cfg.resume is True
+    assert cfg.checkpoint_every_pages == 25
+
+
+# =========================================================================== #
+# WI-A4 / WI-A5 / WI-A6: resumable harvest via the per-source checkpoint sidecar.
+# A kill is simulated by a save-hook that persists the periodic state then raises,
+# leaving the exact on-disk state an OS SIGKILL would. All offline (fake transport).
+# =========================================================================== #
+def _kill_after_n_saves(monkeypatch, n):
+    """Patch _HarvestCheckpoint.save to persist normally but raise _Killed once it
+    has been called `n` times -- simulating an OS kill right after a periodic flush."""
+    real_save = _HarvestCheckpoint.save
+    state = {"calls": 0}
+
+    class _Killed(Exception):
+        pass
+
+    def _save_then_maybe_kill(self):
+        state["calls"] += 1
+        real_save(self)
+        if state["calls"] >= n:
+            raise _Killed()
+
+    monkeypatch.setattr(_HarvestCheckpoint, "save", _save_then_maybe_kill)
+    return _Killed
+
+
+def test_checkpoint_fingerprint_includes_page_count():
+    """WI-A4 AC: the fingerprint changes with page_count (a re-seed invalidates a
+    resume) and with the endpoint set, but is stable otherwise."""
+    eps = {"Practitioner": "https://h/api/Practitioner"}
+    fp_a = _HarvestCheckpoint.compute_fingerprint(endpoints=eps, page_count=1000)
+    fp_b = _HarvestCheckpoint.compute_fingerprint(endpoints=eps, page_count=500)
+    fp_c = _HarvestCheckpoint.compute_fingerprint(endpoints=eps, page_count=1000)
+    fp_d = _HarvestCheckpoint.compute_fingerprint(
+        endpoints={"Location": "https://h/api/Location"}, page_count=1000)
+    assert fp_a == fp_c and fp_a != fp_b and fp_a != fp_d
+
+
+def test_checkpoint_load_corrupt_or_missing_returns_none(tmp_path):
+    """WI-A4 AC: a missing/corrupt/schema-incomplete checkpoint loads as None (no
+    resume -> a safe fresh restart), never raising."""
+    assert _HarvestCheckpoint.load(path=tmp_path / "nope.json") is None
+    bad = tmp_path / "bad.json"
+    bad.write_text("{ not json")
+    assert _HarvestCheckpoint.load(path=bad) is None
+    incomplete = tmp_path / "inc.json"
+    incomplete.write_text(json.dumps({"base_url": "https://h/api"}))  # no fingerprint
+    assert _HarvestCheckpoint.load(path=incomplete) is None
+
+
+def test_checkpoint_sidecar_excluded_from_mirror_walk(tmp_path):
+    """WI-A4 AC: the `_harvest/_checkpoint/` sidecar is under the reserved `_harvest/`
+    tree, so Steps 20/30's mirror walk never sees it as payer content."""
+    root = tmp_path / "raw"
+    (root / "host" / "api" / "Practitioner").mkdir(parents=True)
+    (root / "host" / "api" / "Practitioner" / "0001.json").write_bytes(b"{}")
+    (root / "_harvest" / "_checkpoint").mkdir(parents=True)
+    (root / "_harvest" / "_checkpoint" / "host__api.json").write_bytes(b"{}")
+    files = [str(p.relative_to(root)) for p in iter_mirror_files(raw_root=str(root))]
+    assert files == ["host/api/Practitioner/0001.json"]
+
+
+def _resume_run1_responses(ep):
+    """Probe + 2 pages (page 2 fetched, then the kill fires on its periodic save)."""
+    return [_resp(_plannet_cs(["Practitioner"])),
+            _resp(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)),
+            _resp(searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI))]
+
+
+def test_resume_after_kill_continues_from_cursor(tmp_path, monkeypatch):
+    """WI-A5/A6 AC: a killed harvest resumes at page K+1 from the recorded `next`
+    cursor -- NOT restarting page 1, NOT re-seeding -- and completes."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+    cfg = FhirConfig(checkpoint_every_pages=1)
+
+    # Run 1: kill right after page 2's periodic checkpoint save. Saves fire as:
+    # #1 = the initial fresh-checkpoint save, #2 = page 1's, #3 = page 2's.
+    killed = _kill_after_n_saves(monkeypatch, 3)
+    h1, _, _, f1 = _harvester(tmp_path, _resume_run1_responses(ep),
+                              out=out, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+
+    ckpt = Path(out) / "_harvest" / "_checkpoint" / "fhir.example.org__api.json"
+    assert ckpt.exists()                                   # sidecar persisted by the kill
+    manifest = Path(out) / "_harvest" / "fhir.example.org__api.json"
+    assert not manifest.exists()                           # kill -> no completion manifest
+
+    # Run 2 (resume): probe again + fetch ONLY page 3 from the ?p=3 cursor.
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h2, _, _, f2 = _harvester(tmp_path, r2, out=out, config=cfg, freshness_days=1)
+    deferred = h2.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    # Resume followed the cursor (un-seeded), did NOT restart at a seeded page 1.
+    assert f2.connections[1].path == "/api/Practitioner?p=3"
+    assert len(f2.connections) == 2                        # probe + page 3 only
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json", "0003.json"}
+    assert manifest.exists() and not ckpt.exists()         # completed + sidecar cleaned
+    m = json.loads(manifest.read_bytes())
+    assert [f["page_index"] for f in m["files"]] == [1, 2, 3]
+
+
+def test_resume_result_is_byte_identical_to_uninterrupted(tmp_path, monkeypatch):
+    """WI-A5 AC: a resumed harvest yields a manifest byte-for-byte identical to one
+    produced by an uninterrupted run (deterministic, no wall-clock, same request
+    URLs/hashes/next-followed flags)."""
+    ep = "https://fhir.example.org/api/Practitioner"
+    cfg = FhirConfig(checkpoint_every_pages=1)
+
+    # Uninterrupted baseline (3 pages in one run).
+    out_a = str(tmp_path / "a")
+    ra = _resume_run1_responses(ep) + [
+        _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    ha, _, _, _ = _harvester(tmp_path, ra, out=out_a, config=cfg, freshness_days=1)
+    ha.harvest_row(urls=["https://fhir.example.org/api"])
+    man_a = (Path(out_a) / "_harvest" / "fhir.example.org__api.json").read_bytes()
+
+    # Killed-then-resumed run (kill after page 2's save -> #3; see the note above).
+    out_b = str(tmp_path / "b")
+    killed = _kill_after_n_saves(monkeypatch, 3)
+    hb1, _, _, _ = _harvester(tmp_path, _resume_run1_responses(ep),
+                              out=out_b, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        hb1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    hb2, _, _, _ = _harvester(tmp_path, r2, out=out_b, config=cfg, freshness_days=1)
+    hb2.harvest_row(urls=["https://fhir.example.org/api"])
+    man_b = (Path(out_b) / "_harvest" / "fhir.example.org__api.json").read_bytes()
+
+    assert man_a == man_b
+
+
+def test_resume_disabled_restarts_fresh(tmp_path, monkeypatch):
+    """WI-A6 AC: with FHIR_RESUME off, a fresh matching checkpoint is ignored -- the
+    source restarts at a seeded page 1 (today's non-resumable behavior)."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+
+    killed = _kill_after_n_saves(monkeypatch, 2)
+    h1, _, _, _ = _harvester(tmp_path, _resume_run1_responses(ep), out=out,
+                             config=FhirConfig(checkpoint_every_pages=1), freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+
+    # Run 2 with resume OFF: a full fresh 1-page harvest, starting at a seeded page 1.
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h2, _, _, f2 = _harvester(
+        tmp_path, r2, out=out,
+        config=FhirConfig(resume=False, page_count=1000), freshness_days=1)
+    h2.harvest_row(urls=["https://fhir.example.org/api"])
+    assert f2.connections[1].path == "/api/Practitioner?_count=1000"   # fresh seeded p1
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json"}      # replaced, not resumed
+
+
+def test_resume_fingerprint_mismatch_restarts_fresh(tmp_path, monkeypatch):
+    """WI-A6 AC: a checkpoint whose fingerprint no longer matches (page_count changed
+    -> the seed changed) is NOT resumed; the source restarts fresh."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+
+    killed = _kill_after_n_saves(monkeypatch, 2)
+    h1, _, _, _ = _harvester(tmp_path, _resume_run1_responses(ep), out=out,
+                             config=FhirConfig(checkpoint_every_pages=1, page_count=1000),
+                             freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+
+    # Run 2 with a DIFFERENT page_count -> fingerprint mismatch -> fresh restart.
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h2, _, _, f2 = _harvester(
+        tmp_path, r2, out=out,
+        config=FhirConfig(page_count=500, checkpoint_every_pages=1), freshness_days=1)
+    h2.harvest_row(urls=["https://fhir.example.org/api"])
+    assert f2.connections[1].path == "/api/Practitioner?_count=500"   # fresh seeded p1
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json"}
+
+
+def test_checkpoint_every_zero_completes_without_periodic_save(tmp_path):
+    """WI-A5 AC: FHIR_CHECKPOINT_EVERY_PAGES<=0 disables periodic flushes (no
+    ZeroDivisionError); the on-exit save + completion still write the manifest and
+    clean the sidecar."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+    r = [_resp(_plannet_cs(["Practitioner"])),
+         _resp(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)),
+         _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h, dq, _, _ = _harvester(tmp_path, r, out=out,
+                             config=FhirConfig(checkpoint_every_pages=0), freshness_days=1)
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json"}
+    assert (Path(out) / "_harvest" / "fhir.example.org__api.json").exists()
+    assert not (Path(out) / "_harvest" / "_checkpoint" / "fhir.example.org__api.json").exists()
+
+
+def test_fresh_manifest_skip_unlinks_stray_checkpoint(tmp_path):
+    """WI-A6 AC: when a source's manifest is still fresh (a prior harvest completed),
+    the whole source is skipped AND any stray checkpoint sidecar is unlinked -- but
+    the valid pages it once referenced are left intact (unlink FILE only)."""
+    out = str(tmp_path / "raw")
+    man = Path(out) / "_harvest" / "fhir.example.org__api.json"
+    man.parent.mkdir(parents=True, exist_ok=True)
+    man.write_text(json.dumps({"files": []}))
+    ckpt = Path(out) / "_harvest" / "_checkpoint" / "fhir.example.org__api.json"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_text(json.dumps({"base_url": "https://fhir.example.org/api",
+                                "fingerprint": "x", "endpoints": {}, "progress": {}}))
+    page = Path(out) / "fhir.example.org" / "api" / "Practitioner" / "0001.json"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_bytes(b"{}")
+
+    h, dq, _, factory = _harvester(tmp_path, [], out=out, freshness_days=1)
+    assert h.harvest_row(urls=["https://fhir.example.org/api"]) == []
+    assert len(factory.connections) == 0                  # source skipped, no fetch
+    assert not ckpt.exists()                              # stray sidecar unlinked
+    assert page.exists()                                  # valid pages untouched
+
+
+def test_reclassified_source_cleans_stale_checkpoint_pages(tmp_path, monkeypatch):
+    """WI-A6 AC: a source that was mid-harvest (killed) but now returns clinical
+    metadata is flagged not-Plan-Net; its orphan partial pages + sidecar are cleaned
+    with ZERO resource GETs."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+
+    # Kill after page 1's save (#2 = #1 initial + #1 page-1) -> one partial page left.
+    killed = _kill_after_n_saves(monkeypatch, 2)
+    h1, _, _, _ = _harvester(tmp_path, _resume_run1_responses(ep), out=out,
+                             config=FhirConfig(checkpoint_every_pages=1), freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    ckpt = Path(out) / "_harvest" / "_checkpoint" / "fhir.example.org__api.json"
+    assert list(prac.glob("*.json")) and ckpt.exists()    # partial pages + sidecar left
+
+    # Run 2: the source now serves CLINICAL metadata -> not Plan-Net.
+    h2, dq2, _, f2 = _harvester(
+        tmp_path, [_resp(clinical_capability_bytes())], out=out, freshness_days=1)
+    assert h2.harvest_row(urls=["https://fhir.example.org/api"]) == []
+    assert len(f2.connections) == 1                       # probe ONLY, zero resource GETs
+    assert dq2.rows[0]["reason_code"] == "clinical"
+    assert not list(prac.glob("*.json"))                 # orphan pages scoped-deleted
+    assert not ckpt.exists()                              # sidecar dropped
+
+
+# =========================================================================== #
+# BOUNCE fixes: the checkpoint must carry the full cross-invocation accounting
+# state (per-resource DQ rows + cumulative source bytes) so a SIGKILL-then-resume
+# run is INDISTINGUISHABLE from an uninterrupted one -- same DQ report, same page
+# tree/manifest, same byte ceiling. A SIGKILL bypasses the run's `finally` DQ
+# write, so state a done resource emitted (its DQ row) and bytes a killed run
+# already spent must live in the sidecar, not only in memory.
+# =========================================================================== #
+def test_dq_report_identical_across_sigkill_resume(tmp_path, monkeypatch):
+    """FIX 1 AC: resource A (Location) trips a terminal guard (off-host next) and is
+    checkpointed done -> a SIGKILL lands during resource B (Practitioner) -> the
+    resumed run's DQ report is BYTE-IDENTICAL to an uninterrupted run's. Without the
+    checkpointed+replayed DQ rows, A's row vanishes on resume (the kill skipped the
+    `finally` DQ write, and resume skips a done resource without re-emitting).
+
+    FAILS against pre-fix code (resumed report is empty -> A's row lost); PASSES after.
+    """
+    base = "https://fhir.example.org/api"
+    ep_prac = base + "/Practitioner"
+    cs = _plannet_cs(["Location", "Practitioner"])          # sorted -> Location, Practitioner
+    loc_p1 = searchset_page_bytes(                          # Location trips off-host guard
+        entry_type="Location", next_url="https://evil.other/steal?p=2", npi=VALID_NPI)
+    prac_p1 = searchset_page_bytes(next_url=ep_prac + "?p=2", npi=VALID_NPI)
+    prac_p2 = searchset_page_bytes(next_url=ep_prac + "?p=3", npi=VALID_NPI)
+    prac_p3 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)  # no next -> clean end
+    cfg = FhirConfig(checkpoint_every_pages=1)
+
+    # --- Uninterrupted baseline (one run, all pages) ---
+    out_a = str(tmp_path / "a")
+    ra = [_resp(cs), _resp(loc_p1), _resp(prac_p1), _resp(prac_p2), _resp(prac_p3)]
+    ha, dq_a, _, _ = _harvester(tmp_path, ra, out=out_a, config=cfg, freshness_days=1)
+    ha.harvest_row(urls=[base])
+    rep_a = dq_a.write(output_dir=out_a).read_bytes()
+
+    # --- Kill-then-resume run ---
+    # Saves fire: #1 initial, #2 Location p1, #3 Location terminal(done),
+    # #4 Practitioner p1, #5 Practitioner p2 -> kill on #5 (mid resource B).
+    out_b = str(tmp_path / "b")
+    killed = _kill_after_n_saves(monkeypatch, 5)
+    hb1, dq_b1, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(loc_p1), _resp(prac_p1), _resp(prac_p2)],
+        out=out_b, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        hb1.harvest_row(urls=[base])
+    monkeypatch.undo()
+    # The killed run's in-memory DQ row for Location is LOST (no `finally` write);
+    # it survives only because it was checkpointed.
+    assert not (Path(out_b) / "_harvest" / "data_quality_report.csv").exists()
+
+    hb2, dq_b, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(prac_p3)], out=out_b, config=cfg, freshness_days=1)
+    hb2.harvest_row(urls=[base])
+    rep_b = dq_b.write(output_dir=out_b).read_bytes()
+
+    # A's off-host row is present in BOTH, and the reports are byte-identical.
+    assert [r["reason_code"] for r in dq_a.rows] == ["pagination-off-host"]
+    assert dq_b.rows == dq_a.rows
+    assert rep_b == rep_a
+
+
+def test_byte_budget_respected_across_sigkill_resume(tmp_path, monkeypatch):
+    """FIX 2 AC: under budget pressure (a small MAX_FHIR_SOURCE_BYTES that is crossed),
+    a kill+resume run produces the SAME page tree + manifest as an uninterrupted run
+    and never exceeds the ceiling. Pre-fix, resume reset the budget to full, so a
+    resumed run paginated FURTHER (and could consume ~2x the ceiling).
+
+    FAILS against pre-fix code (resumed manifest has an extra page); PASSES after.
+    """
+    base = "https://fhir.example.org/api"
+    ep = base + "/Practitioner"
+    # Equal-length page bodies (single-digit ?p=N); budget of exactly 3 pages so the
+    # 3rd page crosses it and pagination stops before following the 4th `next`.
+    s = len(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI))
+    cfg = FhirConfig(checkpoint_every_pages=1, max_source_bytes=3 * s)
+    p1 = searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI)
+    p3 = searchset_page_bytes(next_url=ep + "?p=4", npi=VALID_NPI)   # has a next, but budget stops
+    p4 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)  # only pre-fix over-reach fetches it
+    cs = _plannet_cs(["Practitioner"])
+    man_rel = Path("_harvest") / "fhir.example.org__api.json"
+
+    # --- Uninterrupted baseline: budget crosses on page 3 ---
+    out_a = str(tmp_path / "a")
+    ha, dq_a, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2), _resp(p3)],
+        out=out_a, config=cfg, freshness_days=1)
+    ha.harvest_row(urls=[base])
+    man_a = (Path(out_a) / man_rel).read_bytes()
+    m_a = json.loads(man_a)
+    assert [f["page_index"] for f in m_a["files"]] == [1, 2, 3]
+    assert sum(f["num_bytes"] for f in m_a["files"]) <= cfg.max_source_bytes
+    assert any(r["reason_code"] == "source-byte-budget" for r in dq_a.rows)
+
+    # --- Kill after page 2, then resume ---
+    out_b = str(tmp_path / "b")
+    killed = _kill_after_n_saves(monkeypatch, 3)            # #1 init, #2 p1, #3 p2 -> kill
+    hb1, _, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)], out=out_b, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        hb1.harvest_row(urls=[base])
+    monkeypatch.undo()
+
+    # Resume: p3 crosses the CARRIED-OVER budget and stops. p4 is offered but must
+    # NOT be fetched -- a pre-fix full-budget reset would follow p3's next and take it.
+    hb2, dq_b, _, f2 = _harvester(
+        tmp_path, [_resp(cs), _resp(p3), _resp(p4)], out=out_b, config=cfg, freshness_days=1)
+    hb2.harvest_row(urls=[base])
+    man_b = (Path(out_b) / man_rel).read_bytes()
+
+    prac = Path(out_b) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json", "0003.json"}
+    assert len(f2.connections) == 2                        # probe + p3 only; p4 NOT fetched
+    assert man_b == man_a                                  # same page tree + manifest
+    assert sum(f["num_bytes"] for f in json.loads(man_b)["files"]) <= cfg.max_source_bytes
+    assert any(r["reason_code"] == "source-byte-budget" for r in dq_b.rows)
+
+
+def test_byte_budget_fail_closed_when_resume_starts_over_budget(tmp_path, monkeypatch):
+    """FIX 2 fail-closed AC: when the kill leaves the source ALREADY at/over budget,
+    a resume must NOT paginate further -- it re-emits the source-byte-budget terminal
+    row (the page that crossed it is already stored) and stops, so the resumed run is
+    indistinguishable from an uninterrupted one and never fetches another page."""
+    base = "https://fhir.example.org/api"
+    ep = base + "/Practitioner"
+    s = len(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI))
+    cfg = FhirConfig(checkpoint_every_pages=1, max_source_bytes=2 * s)   # budget = exactly 2 pages
+    p1 = searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(next_url=ep + "?p=3", npi=VALID_NPI)       # crosses budget; next NOT followed
+    p3 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)  # offered on resume; must NOT be fetched
+    cs = _plannet_cs(["Practitioner"])
+    man_rel = Path("_harvest") / "fhir.example.org__api.json"
+
+    # Uninterrupted baseline: budget crosses on page 2.
+    out_a = str(tmp_path / "a")
+    ha, dq_a, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)], out=out_a, config=cfg, freshness_days=1)
+    ha.harvest_row(urls=[base])
+    man_a = (Path(out_a) / man_rel).read_bytes()
+
+    # Kill right after page 2's save (#1 init, #2 p1, #3 p2) -> resume starts with
+    # consumed == budget, i.e. budget_left == 0 (already exhausted).
+    out_b = str(tmp_path / "b")
+    killed = _kill_after_n_saves(monkeypatch, 3)
+    hb1, _, _, _ = _harvester(
+        tmp_path, [_resp(cs), _resp(p1), _resp(p2)], out=out_b, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        hb1.harvest_row(urls=[base])
+    monkeypatch.undo()
+
+    hb2, dq_b, _, f2 = _harvester(
+        tmp_path, [_resp(cs), _resp(p3)], out=out_b, config=cfg, freshness_days=1)
+    hb2.harvest_row(urls=[base])
+    man_b = (Path(out_b) / man_rel).read_bytes()
+
+    prac = Path(out_b) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json"}
+    assert len(f2.connections) == 1                        # probe ONLY; fail-closed, no page fetched
+    assert man_b == man_a
+    assert dq_b.rows == dq_a.rows                           # same terminal budget row
+    assert dq_b.rows and dq_b.rows[-1]["reason_code"] == "source-byte-budget"
+
+
+# =========================================================================== #
+# WI-A7: a `_count`-seeded INITIAL query that a server rejects with a permanent
+# 4xx (e.g. hxprod 400s on ?_count=1000) automatically retries ONCE, un-seeded,
+# then continues on the server's own `next` cursors -- closing the regression the
+# seed introduced. 5xx/network stay on the fetcher's retry/backoff; a seed no-op
+# (page_count<=0) or a resumed cursor never triggers the fallback. Offline only.
+# =========================================================================== #
+def test_initial_count_400_falls_back_unseeded_and_continues(tmp_path):
+    """CORE PROOF (hxprod-shaped): the seeded initial query 400s, the harvester
+    retries the SAME endpoint un-seeded, that page carries a `next`, and pagination
+    continues on the server cursor. Both pages are stored, the manifest carries NO
+    `_count`, and exactly one count-unsupported-fell-back row (zero pagination-error)
+    is emitted. FAILS on the pre-fix tree (the 400 is terminal -> zero pages)."""
+    ep = "https://fhir.example.org/api/Practitioner"
+    cs = _plannet_cs(["Practitioner"])
+    unseeded_p1 = searchset_page_bytes(next_url=ep + "?page=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(b"{}", status=400), _resp(unseeded_p1), _resp(p2)],
+        config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    # [0]=metadata probe, [1]=seeded initial (400), [2]=un-seeded retry, [3]=next.
+    assert factory.connections[1].path == "/api/Practitioner?_count=1000"
+    assert factory.connections[2].path == "/api/Practitioner"          # un-seeded retry
+    assert factory.connections[3].path == "/api/Practitioner?page=2"   # server cursor
+    assert len(factory.connections) == 4
+
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert (prac / "0001.json").exists() and (prac / "0002.json").exists()
+
+    manifest = Path(out) / "_harvest" / "fhir.example.org__api.json"
+    m = json.loads(manifest.read_bytes())
+    assert len(m["files"]) == 2
+    assert all("_count" not in f["request_url"] for f in m["files"])
+
+    fb = [r for r in dq.rows if r["reason_code"] == "count-unsupported-fell-back"]
+    assert len(fb) == 1
+    assert fb[0]["url"] == ep + "?_count=1000"           # DQ url = the seeded url
+    assert fb[0]["probe_url"] == ep                       # probe_url = the endpoint
+    assert not any(r["reason_code"] == "pagination-error" for r in dq.rows)
+
+
+def test_initial_count_400_then_unseeded_also_fails_flags_pagination_error(tmp_path):
+    """The fallback fires at most ONCE: a seeded 400 followed by an un-seeded 400 is
+    terminal -- both a count-unsupported-fell-back AND a pagination-error row, no page
+    stored, and exactly one un-seeded retry (3 connections total)."""
+    cs = _plannet_cs(["Practitioner"])
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(b"{}", status=400), _resp(b"{}", status=400)],
+        config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert len(factory.connections) == 3                 # probe + seeded 400 + one un-seeded 400
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert not list(prac.glob("*.json"))                 # nothing stored
+    assert any(r["reason_code"] == "count-unsupported-fell-back" for r in dq.rows)
+    assert any(r["reason_code"] == "pagination-error" for r in dq.rows)
+
+
+def test_seed_noop_endpoint_400_does_not_falsely_fall_back(tmp_path):
+    """With FHIR_PAGE_COUNT<=0 the initial query is un-seeded, so a 400 is NOT a
+    count-rejection -- re-fetching the identical url would be pointless. The guard
+    (url != endpoint_url) excludes it: pagination-error only, no fallback, no retry."""
+    cs = _plannet_cs(["Practitioner"])
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(b"{}", status=400)],
+        config=FhirConfig(page_count=0))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert len(factory.connections) == 2                 # probe + one 400; no pointless retry
+    assert any(r["reason_code"] == "pagination-error" for r in dq.rows)
+    assert not any(r["reason_code"] == "count-unsupported-fell-back" for r in dq.rows)
+
+
+def test_5xx_on_initial_seeded_is_not_count_fallback(tmp_path):
+    """A 5xx on the seeded initial query is a TransientError (retryable by the
+    fetcher's own backoff), NOT a permanent 4xx count-rejection -- the fallback guard
+    excludes it. Built with max_retries=1 so the 500 raises immediately (no sleep)."""
+    cs = _plannet_cs(["Practitioner"])
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(b"{}", status=500)],
+        config=FhirConfig(page_count=1000), fetch_max_retries=1)
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert len(factory.connections) == 2                 # probe + one 500; no un-seeded retry
+    assert any(r["reason_code"] == "pagination-error" for r in dq.rows)
+    assert not any(r["reason_code"] == "count-unsupported-fell-back" for r in dq.rows)
+
+
+def test_count_fallback_lineage_has_no_count(tmp_path):
+    """End-to-end: a source harvested via the un-seeded fallback then split by Step 30
+    yields a data_lineage.csv whose source_url column carries NO `_count` artifact."""
+    ep = "https://fhir.example.org/api/Practitioner"
+    cs = _plannet_cs(["Practitioner"])
+    unseeded_p1 = searchset_page_bytes(next_url=ep + "?page=2", npi=VALID_NPI)
+    p2 = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(cs), _resp(b"{}", status=400), _resp(unseeded_p1), _resp(p2)],
+        config=FhirConfig(page_count=1000))
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    split = tmp_path / "split"
+    SplitOrchestrator.run(raw_root=out, split_backend=LocalDirBackend(root=str(split)),
+                          lineage_rel_path="data_lineage.csv", sample_every_n=500)
+    rows = list(csv.DictReader((split / "data_lineage.csv").open()))
+    assert rows                                           # both fallback pages split
+    assert all("_count" not in r["source_url"] for r in rows)
+
+
+def test_count_fallback_resume_idempotent(tmp_path, monkeypatch):
+    """A harvest that fell back un-seeded and was then killed AFTER page 1's checkpoint
+    but BEFORE completion resumes on the server cursor -- un-seeded, with NO `?_count=`
+    on any resumed connection (the fallback is initial-page-only). Gary/QA parity: the
+    resumed DQ report must carry EXACTLY ONE count-unsupported-fell-back row (replayed
+    from the checkpoint), matching an uninterrupted run's single informational row --
+    NOT re-emitted a second time, NOT dropped. FAILS pre-fix (the row is dropped: the
+    SIGKILL skipped the `finally` DQ write and resume snapshots dq_start fresh)."""
+    out = str(tmp_path / "raw")
+    ep = "https://fhir.example.org/api/Practitioner"
+    cfg = FhirConfig(checkpoint_every_pages=1, page_count=1000)
+
+    # Run 1: seeded 400 -> un-seeded page 1 (has a next) -> kill on page 1's save.
+    # Saves fire: #1 initial fresh checkpoint, #2 page 1's periodic flush -> kill.
+    killed = _kill_after_n_saves(monkeypatch, 2)
+    unseeded_p1 = searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)
+    h1, dq1, _, f1 = _harvester(
+        tmp_path, [_resp(cs := _plannet_cs(["Practitioner"])),
+                   _resp(b"{}", status=400), _resp(unseeded_p1)],
+        out=out, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+    assert any(r["reason_code"] == "count-unsupported-fell-back" for r in dq1.rows)
+
+    # Run 2 (resume): probe again + fetch ONLY page 2 from the ?p=2 cursor, un-seeded.
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h2, dq2, _, f2 = _harvester(tmp_path, r2, out=out, config=cfg, freshness_days=1)
+    h2.harvest_row(urls=["https://fhir.example.org/api"])
+
+    assert f2.connections[1].path == "/api/Practitioner?p=2"       # resumed on cursor
+    assert all("_count" not in c.path for c in f2.connections)     # never re-seeded
+    # Parity: the recovered row is REPLAYED exactly once (uninterrupted runs emit one),
+    # neither dropped nor re-emitted a second time.
+    assert [r["reason_code"] for r in dq2.rows].count("count-unsupported-fell-back") == 1
+    fb = next(r for r in dq2.rows if r["reason_code"] == "count-unsupported-fell-back")
+    assert fb["url"] == ep + "?_count=1000" and fb["probe_url"] == ep
+    prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
+    assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json"}

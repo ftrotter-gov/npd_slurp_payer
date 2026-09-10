@@ -13,4 +13,5 @@ payer_split_data/
 # The committed copy of the CapabilityStatement lives at
 # tests/fixtures/humana_capabilitystatement.json; this cache dir stays ignored.
 payer_raw_data_cache_canary/
+payer_split_data_canary/
 payer_url_list_canary.csv
