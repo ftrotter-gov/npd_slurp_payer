@@ -21,9 +21,17 @@ from pathlib import Path
 from typing import List, Set, Tuple, Optional, Any
 from urllib.parse import urlparse, urljoin, urlunparse
 
-import requests
 from dotenv import load_dotenv
 import os
+
+# Transport is the hardened, SSRF-safe fetcher (vendored) -- NOT requests. It
+# streams to a `.part` tempfile under a byte ceiling and atomically publishes into
+# the mirror, follows redirects with per-hop re-validation, and pins the resolved
+# public IP. See hardened_fetch_payer.py.
+from hardened_fetch_payer import (
+    HardenedPayerFetcher, FetchError, UnsafeTargetError, OversizeError,
+)
+from storage import make_backend
 
 
 class ConfigLoader:
@@ -52,6 +60,54 @@ class ConfigLoader:
         except ValueError:
             logging.warning("step_10_download.py Warning: DOWNLOAD_FRESHNESS_DAYS must be an integer, using default of 1")
             return 1
+
+    @staticmethod
+    def _get_int(name: str, default: int) -> int:
+        try:
+            return int(os.getenv(name, str(default)))
+        except (TypeError, ValueError):
+            logging.warning(f"step_10_download.py Warning: {name} must be an integer, using default {default}")
+            return default
+
+    @staticmethod
+    def _get_float(name: str, default: float) -> float:
+        try:
+            return float(os.getenv(name, str(default)))
+        except (TypeError, ValueError):
+            logging.warning(f"step_10_download.py Warning: {name} must be a number, using default {default}")
+            return default
+
+    @staticmethod
+    def build_fetcher() -> HardenedPayerFetcher:
+        """Construct the hardened transport from .env (all knobs have safe defaults)."""
+        return HardenedPayerFetcher(
+            connect_timeout=ConfigLoader._get_float('FETCH_CONNECT_TIMEOUT_SECONDS', 5.0),
+            read_timeout=ConfigLoader._get_float('FETCH_READ_TIMEOUT_SECONDS', 15.0),
+            total_deadline=ConfigLoader._get_float('FETCH_TOTAL_DEADLINE_SECONDS', 300.0),
+            max_download_bytes=ConfigLoader._get_int('MAX_DOWNLOAD_BYTES', 512 * 1024 * 1024),
+            max_redirects=ConfigLoader._get_int('MAX_REDIRECTS', 5),
+            max_retries=ConfigLoader._get_int('FETCH_MAX_RETRIES', 3),
+        )
+
+    @staticmethod
+    def build_politeness() -> "PolitenessGate":
+        """Construct the per-host politeness gate from .env."""
+        return PolitenessGate(
+            delay_seconds=ConfigLoader._get_float('PER_HOST_DELAY_SECONDS', 1.0))
+
+    @staticmethod
+    def build_raw_backend():
+        """Return a raw StorageBackend when RAW_BACKEND=s3, else None (local mirror
+        is the deliverable). The raw bucket is DISTINCT from the split bucket and
+        never conflated."""
+        kind = os.getenv('RAW_BACKEND', 'local').strip().lower()
+        if kind != 's3':
+            return None
+        return make_backend(
+            kind='s3',
+            bucket=os.getenv('RAW_S3_BUCKET'),
+            prefix=os.getenv('RAW_S3_PREFIX', ''),
+        )
 
 
 class ExcludedDomains:
@@ -262,41 +318,83 @@ class URLParser:
                 urls.add(absolute_url)
 
 
+class UnsafePathError(Exception):
+    """A URL composed to a filesystem path that escapes the output root (path
+    traversal via `..`, an absolute/separator-bearing segment, or a resolved path
+    outside the root). Callers fail-closed per-URL: log + continue, never crash."""
+
+
 class FileSystemManager:
     """Manages filesystem operations for downloaded files."""
-    
+
+    @staticmethod
+    def _is_within(*, root: Path, dest: Path) -> bool:
+        """True iff `dest` resolves to a location at or under `root`. Used as the
+        belt-and-suspenders containment check after per-segment rejection."""
+        try:
+            rp = Path(root).resolve()
+            dp = Path(dest).resolve()
+        except (OSError, RuntimeError):
+            return False
+        return dp == rp or dp.is_relative_to(rp)
+
     @staticmethod
     def url_to_filepath(*, url: str, output_dir: str) -> Path:
         """
         Convert URL to local filesystem path.
-        
+
         Preserves the exact URL structure without adding extensions.
-        
+
+        SECURITY (C1): Phase-2 URLs are extracted from fetched HOSTILE JSON and
+        added verbatim, so the URL path is attacker-controlled. Every derived
+        segment is rejected if it is empty, `.`/`..`, absolute, or carries a path
+        separator, and the composed destination is confined under `output_dir`.
+        A violation raises UnsafePathError (caller logs + continues); this runs
+        BEFORE any fetch, unlink, or convert pass touches the path.
+
         Args:
             url: URL to convert
             output_dir: Root output directory
-            
+
         Returns:
             Path object for the local file
+
+        Raises:
+            UnsafePathError: if the URL would escape the output root.
         """
         parsed = urlparse(url)
-        
-        # Start with domain
-        path_parts = [output_dir, parsed.netloc]
-        
-        # Add path components
+
+        # Start with domain, then the URL path components.
+        segments = [parsed.netloc]
         url_path = parsed.path.lstrip('/')
-        
+
         if not url_path or url_path.endswith('/'):
             # URL ends with slash or has no path - use index.json
             if url_path:
-                path_parts.extend(url_path.rstrip('/').split('/'))
-            path_parts.append('index.json')
+                segments.extend(url_path.rstrip('/').split('/'))
+            segments.append('index.json')
         else:
             # URL has a path - use it as-is (do not add extensions)
-            path_parts.extend(url_path.split('/'))
-        
-        return Path(*path_parts)
+            segments.extend(url_path.split('/'))
+
+        # C1: reject any traversal / absolute / separator / empty / null segment
+        # BEFORE it is composed into a write path.
+        for seg in segments:
+            if (seg in ('', '.', '..')
+                    or seg.startswith(('/', '\\'))
+                    or '/' in seg or '\\' in seg or '\x00' in seg):
+                raise UnsafePathError(
+                    f"refusing unsafe path segment {seg!r} derived from URL {url!r}")
+
+        root = Path(output_dir)
+        dest = root.joinpath(*segments)
+
+        # C1 belt-and-suspenders: the resolved destination MUST stay under root.
+        if not FileSystemManager._is_within(root=root, dest=dest):
+            raise UnsafePathError(
+                f"refusing path outside output root: {url!r} -> {dest}")
+
+        return dest
     
     @staticmethod
     def is_file_fresh(*, filepath: Path, freshness_days: int) -> bool:
@@ -390,66 +488,106 @@ class FileSystemManager:
             f.write(content)
 
 
+class URLNormalizer:
+    """Enforces the spec's 'use HTTPS whenever specified' as a fail-closed rule."""
+
+    @staticmethod
+    def to_https(*, url: str) -> Optional[str]:
+        """
+        Normalize an extracted/seed URL to https, or return None (refuse) if it
+        cannot be. https:// is used as-is; http:// is UPGRADED to https:// (the
+        hardened fetcher is https-only, so a plaintext target would be refused
+        anyway); any other scheme is refused. The caller logs the refusal and
+        continues (a bad target never halts the run).
+        """
+        parsed = urlparse(url)
+        if parsed.scheme == "https":
+            return url
+        if parsed.scheme == "http":
+            return urlunparse(parsed._replace(scheme="https"))
+        return None
+
+
+class PolitenessGate:
+    """
+    Per-host politeness: serialize requests to a host and enforce a minimum delay
+    between them, so the crawler does not hammer any single payer origin. The
+    orchestrator is single-threaded, so per-host serialization is inherent; this
+    adds the configurable inter-request spacing.
+    """
+
+    def __init__(self, *, delay_seconds: float = 1.0, sleep=time.sleep,
+                 clock=time.monotonic):
+        self._delay = max(0.0, delay_seconds)
+        self._last: dict = {}
+        self._sleep = sleep
+        self._clock = clock
+
+    def wait(self, *, host: str) -> None:
+        if self._delay <= 0 or not host:
+            self._last[host] = self._clock()
+            return
+        now = self._clock()
+        last = self._last.get(host)
+        if last is not None:
+            elapsed = now - last
+            if elapsed < self._delay:
+                self._sleep(self._delay - elapsed)
+        self._last[host] = self._clock()
+
+
 class Downloader:
-    """Handles HTTP downloads with retry logic."""
-    
+    """Handles downloads via the hardened, SSRF-safe fetcher (streams to file)."""
+
     @staticmethod
-    def download_url(*, url: str, max_retries: int = 3) -> Tuple[bool, Optional[bytes], Optional[str]]:
+    def download_to_file(*, url: str, filepath: Path, fetcher: HardenedPayerFetcher,
+                         politeness: "PolitenessGate" = None) -> Tuple[bool, Optional[str]]:
         """
-        Download content from a URL with retry logic.
-        
-        Args:
-            url: URL to download
-            max_retries: Maximum number of retry attempts
-            
-        Returns:
-            Tuple of (success, content, error_message)
+        Fetch `url` into `filepath` via the hardened fetcher. The fetcher follows
+        redirects (re-validating each hop), enforces the byte ceiling mid-stream,
+        and atomically publishes the completed file. Retry/backoff for transient
+        failures happens inside the fetcher.
+
+        Returns (success, error_message). A failure -- unreachable, oversize, or
+        an SSRF/scheme refusal -- is logged and the run continues (never halts).
         """
-        for attempt in range(max_retries):
-            try:
-                # Make request with redirects enabled
-                response = requests.get(url, allow_redirects=True, timeout=30)
-                response.raise_for_status()
-                
-                logging.info(f"Downloading: {url}")
-                return True, response.content, None
-                
-            except Exception as e:
-                error_msg = f"step_10_download.py Error downloading {url}: {str(e)}"
-                
-                # Check if we should retry
-                if attempt < max_retries - 1 and Downloader._should_retry(exception=e):
-                    logging.warning(f"Retrying: {url} (attempt {attempt + 1}/{max_retries})")
-                    time.sleep(2 ** attempt)  # Exponential backoff
-                    continue
-                else:
-                    logging.error(f"Failed: {url} - {error_msg}")
-                    return False, None, error_msg
-        
-        return False, None, f"step_10_download.py Error: Max retries exceeded for {url}"
-    
-    @staticmethod
-    def _should_retry(*, exception: Exception) -> bool:
-        """
-        Determine if an exception represents a transient error worth retrying.
-        
-        Args:
-            exception: The exception that occurred
-            
-        Returns:
-            True if the error seems transient, False otherwise
-        """
-        # Network errors, timeouts, and 5xx server errors are retryable
-        if isinstance(exception, requests.exceptions.RequestException):
-            if isinstance(exception, requests.exceptions.Timeout):
-                return True
-            if isinstance(exception, requests.exceptions.ConnectionError):
-                return True
-            if isinstance(exception, requests.exceptions.HTTPError):
-                if exception.response is not None and exception.response.status_code >= 500:
-                    return True
-        
-        return False
+        # Fail-closed https normalization: http -> https upgrade, else refuse.
+        normalized = URLNormalizer.to_https(url=url)
+        if normalized is None:
+            msg = f"step_10_download.py Refused (non-http(s) scheme): {url}"
+            logging.error(msg)
+            return False, msg
+
+        # Preserve the prior save_content behavior: if the target path already
+        # exists as a directory, write into index.json inside it.
+        dest = filepath
+        if dest.exists() and dest.is_dir():
+            logging.warning(
+                f"step_10_download.py Warning: Path exists as directory, saving to index.json: {dest}"
+            )
+            dest = dest / "index.json"
+
+        if politeness is not None:
+            host = urlparse(normalized).hostname or ""
+            politeness.wait(host=host)
+
+        try:
+            fetcher.fetch_to_file(url=normalized, dest_path=dest)
+            logging.info(f"Downloading: {url}")
+            return True, None
+        except UnsafeTargetError as e:
+            # SSRF / scheme / port refusal -- fail-closed, logged, run continues.
+            msg = f"step_10_download.py Refused (unsafe target): {url} - {e}"
+            logging.error(msg)
+            return False, msg
+        except OversizeError as e:
+            msg = f"step_10_download.py Refused (oversize): {url} - {e}"
+            logging.error(msg)
+            return False, msg
+        except FetchError as e:
+            msg = f"step_10_download.py Error downloading {url}: {e}"
+            logging.error(f"Failed: {url} - {msg}")
+            return False, msg
 
 
 class DownloadQueue:
@@ -521,14 +659,21 @@ class DownloadOrchestrator:
     """Orchestrates the two-phase download process."""
     
     @staticmethod
-    def run(*, csv_path: str, output_dir: str, freshness_days: int) -> None:
+    def run(*, csv_path: str, output_dir: str, freshness_days: int,
+            fetcher: HardenedPayerFetcher, politeness: "PolitenessGate" = None,
+            raw_backend=None) -> None:
         """
         Main entry point for the download process.
-        
+
         Args:
             csv_path: Path to CSV file with starting URLs
             output_dir: Output directory for downloads
             freshness_days: Freshness threshold in days
+            fetcher: The hardened SSRF-safe transport used for every download.
+            politeness: Optional per-host politeness gate.
+            raw_backend: Optional StorageBackend to ALSO publish each raw file to
+                (e.g. a versioned S3 bucket when RAW_BACKEND=s3). The local mirror
+                at output_dir is always maintained regardless.
         """
         logging.info("="*70)
         logging.info("FHIR Dataset Downloader - Starting")
@@ -557,7 +702,10 @@ class DownloadOrchestrator:
         index_files = DownloadOrchestrator._download_phase_1(
             urls=urls,
             output_dir=output_dir,
-            freshness_days=freshness_days
+            freshness_days=freshness_days,
+            fetcher=fetcher,
+            politeness=politeness,
+            raw_backend=raw_backend
         )
         logging.info(f"\nPhase 1 complete: {len(index_files)} index files available")
         
@@ -568,7 +716,10 @@ class DownloadOrchestrator:
         DownloadOrchestrator._download_phase_2(
             index_files=index_files,
             output_dir=output_dir,
-            freshness_days=freshness_days
+            freshness_days=freshness_days,
+            fetcher=fetcher,
+            politeness=politeness,
+            raw_backend=raw_backend
         )
         
         logging.info("\n" + "="*70)
@@ -576,15 +727,20 @@ class DownloadOrchestrator:
         logging.info("="*70)
     
     @staticmethod
-    def _download_phase_1(*, urls: List[str], output_dir: str, freshness_days: int) -> List[Path]:
+    def _download_phase_1(*, urls: List[str], output_dir: str, freshness_days: int,
+                          fetcher: HardenedPayerFetcher, politeness: "PolitenessGate" = None,
+                          raw_backend=None) -> List[Path]:
         """
         Phase 1: Download index files from CSV.
-        
+
         Args:
             urls: List of URLs to download
             output_dir: Output directory
             freshness_days: Freshness threshold
-            
+            fetcher: Hardened transport
+            politeness: Optional per-host politeness gate
+            raw_backend: Optional StorageBackend to also publish raw files to
+
         Returns:
             List of successfully downloaded (or fresh) index file paths
         """
@@ -604,8 +760,12 @@ class DownloadOrchestrator:
         download_count = 0
         
         for url in unique_urls:
-            filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
-            
+            try:
+                filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
+            except UnsafePathError as e:
+                logging.error(f"step_10_download.py Refused (unsafe path): {url} - {e}")
+                continue
+
             # Check if file is fresh (applies to BOTH Phase 1 and Phase 2)
             if FileSystemManager.is_file_fresh(filepath=filepath, freshness_days=freshness_days):
                 # Skip silently - no logging for fresh files
@@ -616,27 +776,54 @@ class DownloadOrchestrator:
             download_count += 1
             logging.info(f"\nDownload #{download_count}: {url}")
             
-            # Download the file
-            success, content, error = Downloader.download_url(url=url)
-            
+            # Resolve file/dir conflicts, then stream the file into the mirror.
+            FileSystemManager.ensure_directory_exists(filepath=filepath)
+            success, error = Downloader.download_to_file(
+                url=url, filepath=filepath, fetcher=fetcher, politeness=politeness)
+
             if success:
-                FileSystemManager.ensure_directory_exists(filepath=filepath)
-                FileSystemManager.save_content(filepath=filepath, content=content)
                 index_files.append(filepath)
+                DownloadOrchestrator._publish_raw(
+                    raw_backend=raw_backend, filepath=filepath, output_dir=output_dir)
             else:
                 logging.error(f"step_10_download.py Error: Failed to download index file: {url}")
-        
+
         return index_files
+
+    @staticmethod
+    def _publish_raw(*, raw_backend, filepath: Path, output_dir: str) -> None:
+        """Optionally publish a just-downloaded raw file to the raw StorageBackend
+        (e.g. a versioned S3 bucket) at its mirror-relative path. No-op when
+        RAW_BACKEND=local (the local mirror is the deliverable)."""
+        if raw_backend is None:
+            return
+        # The fetcher may have redirected a bare path to index.json; publish
+        # whatever actually landed on disk.
+        actual = filepath
+        if actual.is_dir():
+            actual = actual / "index.json"
+        if not actual.exists():
+            return
+        try:
+            rel_path = str(actual.relative_to(output_dir))
+        except ValueError:
+            rel_path = actual.name
+        raw_backend.write(rel_path=rel_path, data=actual.read_bytes())
     
     @staticmethod
-    def _download_phase_2(*, index_files: List[Path], output_dir: str, freshness_days: int) -> None:
+    def _download_phase_2(*, index_files: List[Path], output_dir: str, freshness_days: int,
+                          fetcher: HardenedPayerFetcher, politeness: "PolitenessGate" = None,
+                          raw_backend=None) -> None:
         """
         Phase 2: Parse index files and download referenced resources.
-        
+
         Args:
             index_files: List of index file paths to parse
             output_dir: Output directory
             freshness_days: Freshness threshold
+            fetcher: Hardened transport
+            politeness: Optional per-host politeness gate
+            raw_backend: Optional StorageBackend to also publish raw files to
         """
         # Clear the queue from any previous runs
         DownloadQueue.clear()
@@ -691,21 +878,28 @@ class DownloadOrchestrator:
             if url is None:
                 break
             
-            filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
-            
+            try:
+                filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
+            except UnsafePathError as e:
+                logging.error(f"step_10_download.py Refused (unsafe path): {url} - {e}")
+                failed += 1
+                continue
+
             # Check if file is fresh
             if FileSystemManager.is_file_fresh(filepath=filepath, freshness_days=freshness_days):
                 # Skip silently - no logging for fresh files
                 skipped += 1
                 continue
             
-            # Download the file
-            success, content, error = Downloader.download_url(url=url)
-            
+            # Resolve file/dir conflicts, then stream the file into the mirror.
+            FileSystemManager.ensure_directory_exists(filepath=filepath)
+            success, error = Downloader.download_to_file(
+                url=url, filepath=filepath, fetcher=fetcher, politeness=politeness)
+
             if success:
-                FileSystemManager.ensure_directory_exists(filepath=filepath)
-                FileSystemManager.save_content(filepath=filepath, content=content)
                 downloaded += 1
+                DownloadOrchestrator._publish_raw(
+                    raw_backend=raw_backend, filepath=filepath, output_dir=output_dir)
             else:
                 failed += 1
         
@@ -732,8 +926,12 @@ class DownloadOrchestrator:
         paths_must_be_dirs = set()
         
         for url in urls:
-            filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
-            
+            try:
+                filepath = FileSystemManager.url_to_filepath(url=url, output_dir=output_dir)
+            except UnsafePathError:
+                # Unsafe URL is skipped here too; the download loop logs+skips it.
+                continue
+
             # All parent directories must exist as directories
             parent = filepath.parent
             while parent != parent.parent:  # Stop at root
@@ -833,16 +1031,22 @@ def main():
     
     args = parser.parse_args()
     
-    # Load configuration (for freshness setting)
+    # Load configuration (for freshness + transport/backend settings)
     ConfigLoader.load_config()
     freshness_days = ConfigLoader.get_freshness_days()
-    
+    fetcher = ConfigLoader.build_fetcher()
+    politeness = ConfigLoader.build_politeness()
+    raw_backend = ConfigLoader.build_raw_backend()
+
     # Run the downloader
     try:
         DownloadOrchestrator.run(
             csv_path=args.csv_path,
             output_dir=args.output_dir,
-            freshness_days=freshness_days
+            freshness_days=freshness_days,
+            fetcher=fetcher,
+            politeness=politeness,
+            raw_backend=raw_backend
         )
     except Exception as e:
         logging.error(f"step_10_download.py Error: Fatal error: {e}")
