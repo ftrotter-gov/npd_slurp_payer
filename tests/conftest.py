@@ -164,6 +164,38 @@ def other_bytes():
     return json.dumps({"hello": "world", "count": 5}).encode("utf-8")
 
 
+def ndjson_bytes():
+    """FHIR NDJSON: one Plan-Net resource per line (the FHIR Bulk Data $export
+    shape). Mixes an NPI-bearing Practitioner, an Organization, and an id-less
+    Location so split tests exercise both the real-id and fallback-id paths."""
+    lines = [
+        {"resourceType": "Practitioner", "id": "prac-1",
+         "identifier": [{"system": "http://hl7.org/fhir/sid/us-npi", "value": VALID_NPI}],
+         "name": [{"family": "Smith", "given": ["Ada"]}]},
+        {"resourceType": "Organization", "id": "org-1", "name": "Acme Health"},
+        {"resourceType": "Location", "name": "Downtown Clinic"},  # NO id
+    ]
+    return b"\n".join(json.dumps(x).encode("utf-8") for x in lines) + b"\n"
+
+
+def ndjson_idless_bytes():
+    """NDJSON where NO line carries an id -> the splitter must mint a DISTINCT
+    line-scoped fallback id per line (a naive per-line index would collide every
+    uuid5, since uuid5 is keyed on source_url + resource_type + resource_id)."""
+    lines = [
+        {"resourceType": "Location", "name": "Clinic A"},
+        {"resourceType": "Location", "name": "Clinic B"},
+        {"resourceType": "Location", "name": "Clinic C"},
+    ]
+    return b"\n".join(json.dumps(x).encode("utf-8") for x in lines) + b"\n"
+
+
+def pretty_plannet_bundle_bytes():
+    """A SINGLE Plan-Net Bundle, pretty-printed across many lines. It is one JSON
+    document (not NDJSON) -- the multi-line layout must NOT be misread as NDJSON."""
+    return json.dumps(json.loads(plannet_bundle_bytes()), indent=2).encode("utf-8")
+
+
 # --------------------------------------------------------------------------- #
 # FHIR Plan-Net harvest fixtures (Step-10 FHIR mode): CapabilityStatements and
 # paginated searchset Bundles, driven through the injected fake transport.

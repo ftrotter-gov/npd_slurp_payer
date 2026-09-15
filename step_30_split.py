@@ -35,6 +35,10 @@ from step_20_classify import _analyze, PLAN_NET_TYPES, _mrjson_entry
 
 FHIR_FORMAT = "fhir-plannet"
 MRJSON_FORMAT = "machine-readable-json"
+# Newline-delimited JSON ($export output). Its per-line FHIR resources are split
+# into the SAME layer as fhir-plannet (fmt=FHIR_FORMAT), so a resource harvested
+# as NDJSON and one harvested in a Bundle land side-by-side under <host>/fhir-plannet/.
+NDJSON_FORMAT = "fhir-ndjson"
 
 
 def _extract_fhir_resources(obj) -> list:
@@ -100,13 +104,7 @@ class SplitOrchestrator:
             data = filepath.read_bytes()
             info = _analyze(data=data)
             classification = info["classification"]
-            if classification not in (FHIR_FORMAT, MRJSON_FORMAT):
-                stats["skipped_files"] += 1
-                continue
-
-            try:
-                obj = json.loads(data)
-            except (json.JSONDecodeError, ValueError):
+            if classification not in (FHIR_FORMAT, MRJSON_FORMAT, NDJSON_FORMAT):
                 stats["skipped_files"] += 1
                 continue
 
@@ -114,18 +112,33 @@ class SplitOrchestrator:
             bundle_source_file = str(Path(filepath).relative_to(raw_root))
             retrieved_at = _iso_mtime(filepath=filepath)
 
-            if classification == FHIR_FORMAT:
-                n = SplitOrchestrator._split_fhir(
-                    obj=obj, source_url=source_url,
+            if classification == NDJSON_FORMAT:
+                # NDJSON holds >1 document, so a whole-file json.loads would fail;
+                # split it line-by-line instead of materializing one big object.
+                n = SplitOrchestrator._split_ndjson(
+                    data=data, source_url=source_url,
                     bundle_source_file=bundle_source_file,
                     retrieved_at=retrieved_at, split_backend=split_backend,
                     writer=writer, sampler=sampler)
             else:
-                n = SplitOrchestrator._split_mrjson(
-                    obj=obj, source_url=source_url,
-                    bundle_source_file=bundle_source_file,
-                    retrieved_at=retrieved_at, split_backend=split_backend,
-                    writer=writer, sampler=sampler)
+                try:
+                    obj = json.loads(data)
+                except (json.JSONDecodeError, ValueError):
+                    stats["skipped_files"] += 1
+                    continue
+
+                if classification == FHIR_FORMAT:
+                    n = SplitOrchestrator._split_fhir(
+                        obj=obj, source_url=source_url,
+                        bundle_source_file=bundle_source_file,
+                        retrieved_at=retrieved_at, split_backend=split_backend,
+                        writer=writer, sampler=sampler)
+                else:
+                    n = SplitOrchestrator._split_mrjson(
+                        obj=obj, source_url=source_url,
+                        bundle_source_file=bundle_source_file,
+                        retrieved_at=retrieved_at, split_backend=split_backend,
+                        writer=writer, sampler=sampler)
 
             if n > 0:
                 stats["files_split"] += 1
@@ -201,6 +214,64 @@ class SplitOrchestrator:
                 type_component="entry", split_backend=split_backend,
                 writer=writer, sampler=sampler, classification=MRJSON_FORMAT)
             written += 1
+        return written
+
+    @staticmethod
+    def _split_ndjson(*, data, source_url, bundle_source_file, retrieved_at,
+                      split_backend, writer, sampler) -> int:
+        """Split newline-delimited JSON: one JSON value per line. Each line may be
+        a bare FHIR Plan-Net resource, a FHIR Bundle (expanded to its entries), or
+        an MRJSON entry. Lines are iterated lazily off the in-memory bytes so a
+        large $export shard is never re-materialized as one parsed object.
+
+        Id-less FHIR resources get a LINE-SCOPED fallback id (`L{lineno}.{ridx}`)
+        instead of a per-call index: uuid5 is keyed on
+        source_url + resource_type + resource_id, so a plain per-line index would
+        collapse every id-less resource across lines onto one uuid5. The lineno
+        keeps them distinct while staying deterministic across re-runs (the raw
+        bytes -- hence the line numbering -- never change)."""
+        written = 0
+        for lineno, raw_line in enumerate(io.BytesIO(data)):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                doc = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue  # a stray non-JSON line: skip the line, not the file
+
+            # An MRJSON entry line -> the machine-readable-json layer.
+            if _mrjson_entry(doc):
+                npi = doc.get("npi")
+                prov = build_provenance(
+                    source_url=source_url, bundle_source_file=bundle_source_file,
+                    fmt=MRJSON_FORMAT, resource=doc, resource_type="entry",
+                    resource_id=f"L{lineno}", npi=npi, retrieved_at=retrieved_at)
+                SplitOrchestrator._write_entity(
+                    prov=prov, wrapper={"provenance": prov, "entry": doc},
+                    source_host=prov["source_host"], fmt=MRJSON_FORMAT,
+                    type_component="entry", split_backend=split_backend,
+                    writer=writer, sampler=sampler, classification=MRJSON_FORMAT)
+                written += 1
+                continue
+
+            # Otherwise a FHIR resource or Bundle line -> the fhir-plannet layer.
+            for ridx, resource in enumerate(_extract_fhir_resources(doc)):
+                if not isinstance(resource, dict):
+                    continue
+                resource_type = resource.get("resourceType") or "Unknown"
+                resource_id = resource.get("id") or f"L{lineno}.{ridx}"
+                npi = extract_npi_from_fhir(resource=resource)
+                prov = build_provenance(
+                    source_url=source_url, bundle_source_file=bundle_source_file,
+                    fmt=FHIR_FORMAT, resource=resource, resource_type=resource_type,
+                    resource_id=resource_id, npi=npi, retrieved_at=retrieved_at)
+                SplitOrchestrator._write_entity(
+                    prov=prov, wrapper={"provenance": prov, "resource": resource},
+                    source_host=prov["source_host"], fmt=FHIR_FORMAT,
+                    type_component=resource_type, split_backend=split_backend,
+                    writer=writer, sampler=sampler, classification=FHIR_FORMAT)
+                written += 1
         return written
 
 

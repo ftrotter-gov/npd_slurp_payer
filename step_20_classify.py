@@ -3,9 +3,11 @@
 FHIR Payer Slurp - Step 20: classify every file in the raw mirror.
 
 Reads the Step-10 raw mirror (read-only; the mirror is never modified) and labels
-each file as one of four classes, emitting a single-writer `classification.csv`:
+each file as one of five classes, emitting a single-writer `classification.csv`:
 
   fhir-plannet          a FHIR Plan-Net resource, or a Bundle of them
+  fhir-ndjson           newline-delimited JSON carrying FHIR Plan-Net content
+                        (the shape a FHIR Bulk Data `$export` produces)
   machine-readable-json the CY2027 machine-readable directory format
                         (entries shaped {npi, type in {Individual,Facility}, plans[]})
   index                 a document that is primarily a list of URLs
@@ -41,6 +43,12 @@ PLAN_NET_TYPES = frozenset({
     "PractitionerRole",
     "HealthcareService",
 })
+
+# A file that is newline-delimited JSON (one JSON value per line) carrying FHIR
+# Plan-Net content -- the shape FHIR Bulk Data `$export` produces. A whole-file
+# json.loads() cannot parse it (it holds >1 document), so it is detected in
+# _analyze's decode-failure branch rather than the structured path.
+NDJSON_FORMAT = "fhir-ndjson"
 
 
 def _is_url_like(s: str) -> bool:
@@ -109,6 +117,63 @@ def _looks_like_index(obj) -> bool:
     return url_like >= 2 and url_like >= 0.5 * len(strings)
 
 
+# NDJSON detection bound: only the head of a file is inspected to decide the
+# class, so a multi-GB $export shard is classified without materializing every
+# line. A genuine NDJSON stream shows its shape in the first few records.
+_NDJSON_SNIFF_BYTES = 1 << 20  # 1 MiB
+# A single JSON document (compact OR pretty-printed across many lines) is NOT
+# NDJSON -- it already parsed via json.loads() and never reaches the sniffer.
+# Require >=2 line-delimited records so we only ever fire on true multi-doc input.
+_NDJSON_MIN_LINES = 2
+
+
+def _ndjson_line_is_fhir(obj) -> bool:
+    """True if one parsed NDJSON line is a Plan-Net resource or a FHIR Bundle."""
+    if not isinstance(obj, dict):
+        return False
+    return obj.get("resourceType") in PLAN_NET_TYPES or obj.get("resourceType") == "Bundle"
+
+
+def _analyze_ndjson(*, data: bytes):
+    """Detect newline-delimited JSON carrying FHIR Plan-Net content (the shape a
+    FHIR Bulk Data `$export` produces). Only the head of the file is inspected.
+    Returns an _analyze()-shaped dict when the input is FHIR NDJSON, else None
+    (so the caller falls through to 'other').
+
+    Conservative by design: every non-blank line in the sniffed head must be a
+    standalone JSON value (a single non-JSON line means this is not clean NDJSON),
+    and at least one must be a Plan-Net resource or Bundle."""
+    head = data[:_NDJSON_SNIFF_BYTES]
+    text = head.decode("utf-8", errors="ignore")
+    lines = text.split("\n")
+    # If the head was truncated at the sniff boundary, the final line may be a
+    # partial record; drop it so a cut-off JSON value is never mis-parsed.
+    if len(head) == _NDJSON_SNIFF_BYTES and len(lines) > 1:
+        lines = lines[:-1]
+
+    parsed = 0
+    fhir_hits = 0
+    for line in lines:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            return None  # a non-JSON line -> not clean NDJSON
+        parsed += 1
+        if _ndjson_line_is_fhir(obj):
+            fhir_hits += 1
+
+    if parsed < _NDJSON_MIN_LINES or fhir_hits < 1:
+        return None
+    # num_entries: approximate record count over the whole file (cheap newline
+    # count; the head-only sniff cannot see records past the 1 MiB boundary).
+    num_entries = data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+    return {"classification": NDJSON_FORMAT, "resource_type": "",
+            "num_entries": num_entries}
+
+
 def _analyze(*, data: bytes) -> dict:
     """Return {classification, resource_type, num_entries} for the given bytes."""
     try:
@@ -116,6 +181,11 @@ def _analyze(*, data: bytes) -> dict:
     except (json.JSONDecodeError, ValueError, RecursionError, MemoryError):
         # N3: a hostile/oversize-nested stored page can raise more than a decode
         # error; classify it as "other" rather than letting it crash Step 20.
+        # A whole-file json.loads ALSO fails on legitimate newline-delimited JSON
+        # ($export output holds >1 document), so sniff for that shape first.
+        ndjson = _analyze_ndjson(data=data)
+        if ndjson is not None:
+            return ndjson
         return {"classification": "other", "resource_type": "", "num_entries": 0}
 
     resource_type = ""
@@ -163,7 +233,8 @@ def _analyze(*, data: bytes) -> dict:
 def classify(*, data: bytes = None, path=None) -> str:
     """
     Classify a single file's contents. Provide either `data` (bytes) or `path`.
-    Returns one of: 'fhir-plannet', 'machine-readable-json', 'index', 'other'.
+    Returns one of: 'fhir-plannet', 'fhir-ndjson', 'machine-readable-json',
+    'index', 'other'.
     """
     if data is None:
         if path is None:
@@ -192,8 +263,8 @@ class ClassifyOrchestrator:
         # backend's last-write-wins put (truncate-and-rewrite). A re-run over the
         # same raw mirror therefore REPLACES the CSV rather than appending
         # duplicate rows -- matching the README "resumable, idempotent" claim.
-        counts = {"fhir-plannet": 0, "machine-readable-json": 0,
-                  "index": 0, "other": 0}
+        counts = {"fhir-plannet": 0, "fhir-ndjson": 0,
+                  "machine-readable-json": 0, "index": 0, "other": 0}
         sampler = ValidationSampler(sample_every_n=sample_every_n, step="step_20")
 
         buf = io.StringIO()

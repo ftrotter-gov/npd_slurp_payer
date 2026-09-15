@@ -8,7 +8,7 @@ import json
 from storage import LocalDirBackend
 from step_30_split import SplitOrchestrator
 from mirror_paths import iter_mirror_files
-from conftest import VALID_NPI
+from conftest import VALID_NPI, ndjson_bytes, ndjson_idless_bytes
 
 
 def _run_split(raw_root, split_root):
@@ -110,3 +110,75 @@ def test_split_idempotent_uuid5(raw_mirror, tmp_path):
     _run_split(raw_mirror, split_root)
     second = sorted(p.name for p in split_root.rglob("*.json"))
     assert first == second
+
+
+# --- NDJSON ($export) split lane ---------------------------------------------
+def _ndjson_raw(tmp_path, payload, *, host="export.example.org", name="Export.ndjson"):
+    raw = tmp_path / "raw" / host
+    raw.mkdir(parents=True)
+    (raw / name).write_bytes(payload)
+    return tmp_path / "raw"
+
+
+def test_split_ndjson_writes_fhir_resources(tmp_path):
+    """Each NDJSON line's FHIR resource is split into the fhir-plannet layer, so an
+    $export shard and a Bundle contribute to the same per-entity tree."""
+    raw = _ndjson_raw(tmp_path, ndjson_bytes())
+    split_root = tmp_path / "split"
+    stats = _run_split(raw, split_root)
+
+    assert stats["entities_written"] == 3   # 3 resources across 3 lines
+    assert stats["files_split"] == 1
+    fhir_files = list(split_root.rglob("fhir-plannet/**/*.json"))
+    assert len(fhir_files) == 3
+    for fp in fhir_files:
+        obj = json.loads(fp.read_bytes())
+        assert set(obj.keys()) == {"provenance", "resource"}
+        assert obj["provenance"]["format"] == "fhir-plannet"
+        assert obj["provenance"]["uuid5"] == fp.stem
+
+    # The NPI-bearing Practitioner carried its NPI + Luhn validity through.
+    prac = [f for f in fhir_files if json.loads(f.read_bytes())["resource"]
+            ["resourceType"] == "Practitioner"]
+    assert len(prac) == 1
+    prov = json.loads(prac[0].read_bytes())["provenance"]
+    assert prov["npi"] == VALID_NPI
+    assert prov["npi_valid"] is True
+
+
+def test_split_ndjson_idless_lines_get_distinct_paths(tmp_path):
+    """Three id-less resources on distinct lines must produce three DISTINCT uuid5
+    files -- the line-scoped fallback id prevents the collapse a per-line index
+    would cause (uuid5 = f(source_url, resource_type, resource_id))."""
+    raw = _ndjson_raw(tmp_path, ndjson_idless_bytes())
+    split_root = tmp_path / "split"
+    stats = _run_split(raw, split_root)
+
+    assert stats["entities_written"] == 3
+    loc_files = list(split_root.rglob("fhir-plannet/Location/*.json"))
+    assert len(loc_files) == 3
+    uuids = {p.stem for p in loc_files}
+    assert len(uuids) == 3, "id-less NDJSON lines must not collide on one uuid5"
+
+
+def test_split_ndjson_idempotent(tmp_path):
+    """Re-running the NDJSON split reproduces the SAME uuid5 file set (the fallback
+    id is derived from a deterministic line number)."""
+    raw = _ndjson_raw(tmp_path, ndjson_idless_bytes())
+    split_root = tmp_path / "split"
+    _run_split(raw, split_root)
+    first = sorted(p.name for p in split_root.rglob("*.json"))
+    _run_split(raw, split_root)
+    second = sorted(p.name for p in split_root.rglob("*.json"))
+    assert first == second
+
+
+def test_split_ndjson_lineage_rows(tmp_path):
+    raw = _ndjson_raw(tmp_path, ndjson_bytes())
+    split_root = tmp_path / "split"
+    _run_split(raw, split_root)
+    rows = list(csv.DictReader((split_root / "data_lineage.csv").open()))
+    assert len(rows) == 3
+    assert {r["format"] for r in rows} == {"fhir-plannet"}
+    assert {r["resource_type"] for r in rows} == {
+        "Practitioner", "Organization", "Location"}
