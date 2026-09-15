@@ -242,10 +242,15 @@ def test_discriminator_real_canary_is_not_plannet():
 # WI-2 AC: probe outcomes -> flag + skip, ZERO resource GETs, run continues
 # =========================================================================== #
 def test_probe_400_flags_and_skips(tmp_path):
-    h, dq, out, factory = _harvester(tmp_path, [_resp(status=400, body=b"bad")])
+    """A bare base whose /metadata 400s attempts the WI-2b base fallback; when the
+    base ALSO 400s the source is genuinely dead -> flagged metadata-4xx, nothing
+    deferred, and ZERO resource GETs (no page tree written under the source)."""
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(status=400, body=b"bad"), _resp(status=400, body=b"bad")])
     deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
     assert deferred == []
-    assert len(factory.connections) == 1                 # only the probe, ZERO GETs
+    assert len(factory.connections) == 2                 # /metadata probe + base attempt
+    assert not list((Path(out) / "fhir.example.org").rglob("*.json"))   # zero resource GETs
     assert dq.rows[0]["reason_code"] == "metadata-4xx"
 
 
@@ -268,6 +273,99 @@ def test_probe_401_is_auth_gated(tmp_path):
     h, dq, out, factory = _harvester(tmp_path, [_resp(status=401, body=b"no")])
     h.harvest_row(urls=["https://fhir.example.org/api"])
     assert dq.rows[0]["reason_code"] == "auth-gated"
+
+
+# =========================================================================== #
+# WI-2b: bare-base recovery -- a SYNTHESIZED /metadata that 400/404s but whose
+# base itself serves a directory index / CapabilityStatement / Bundle is
+# recovered, not silently dropped (recovers static-index payers). Every existing
+# guard (auth-gated, concrete-doc, explicit-endpoints, off-host redirect) still
+# blocks the fallback; all offline through the fake transport, ZERO live egress.
+# =========================================================================== #
+def test_bare_base_4xx_recovers_index_to_doccrawl(tmp_path):
+    """The load-bearing recovery: bare base, /metadata 400s, the base serves a
+    url-list/index -> the base is DEFERRED to doc-crawl. A deferral is not a
+    quality failure. Exactly two GETs: the /metadata probe + the base fallback."""
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(status=400, body=b"bad"), _resp(index_bytes())])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == ["https://fhir.example.org/api"]
+    assert len(factory.connections) == 2                 # /metadata probe + base GET
+    assert dq.rows == []
+
+
+def test_bare_base_4xx_recovers_capabilitystatement(tmp_path):
+    """Bare base, /metadata 404s, but the base ITSELF serves a Plan-Net
+    CapabilityStatement -> harvested normally (not deferred), zero DQ flags."""
+    cs = _plannet_cs(["Practitioner"])
+    h, dq, out, factory = _harvester(
+        tmp_path,
+        [_resp(status=404, body=b"nope"), _resp(cs),
+         _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert (Path(out) / "fhir.example.org" / "api" / "Practitioner" / "0001.json").exists()
+    assert dq.rows == []
+
+
+def test_bare_base_4xx_recovers_bundle(tmp_path):
+    """Bare base, /metadata 400s, the base serves a searchset Bundle -> stored, not
+    deferred. The Bundle path re-fetches the BASE (not the 400'd /metadata) as
+    page 1: probe(400) + sniff + page1 = 3 GETs."""
+    bundle = searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI)  # no next
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(status=400, body=b"bad"), _resp(bundle), _resp(bundle)])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert (Path(out) / "fhir.example.org" / "api" / "Bundle" / "0001.json").exists()
+    assert dq.rows == []
+
+
+def test_bare_base_401_does_not_fall_back(tmp_path):
+    """An auth-gated (401) /metadata is NEVER retried against the base -- exactly one
+    GET, flagged auth-gated (we do not probe around an authentication wall)."""
+    h, dq, out, factory = _harvester(tmp_path, [_resp(status=401, body=b"no")])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert len(factory.connections) == 1                 # NO base fallback GET
+    assert dq.rows[0]["reason_code"] == "auth-gated"
+
+
+def test_concrete_document_4xx_does_not_fall_back(tmp_path):
+    """A concrete document that 404s is a genuine dead link, not a bare base: no
+    /metadata was synthesized, so there is no base to fall back to -- one GET,
+    flagged metadata-4xx."""
+    h, dq, out, factory = _harvester(tmp_path, [_resp(status=404, body=b"gone")])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/ProviderIndex.json"])
+    assert deferred == []
+    assert len(factory.connections) == 1                 # NO fallback for a document
+    assert dq.rows[0]["reason_code"] == "metadata-4xx"
+
+
+def test_explicit_endpoint_row_4xx_does_not_fall_back(tmp_path):
+    """An authoritative explicit-endpoint row whose /metadata 400s is NOT recovered
+    via a base GET (the endpoints, not a base directory doc, are the source of
+    truth) -- one GET, flagged metadata-4xx."""
+    base = "https://fhir.example.org/api"
+    urls = [f"{base}/practitioner", f"{base}/location"]
+    h, dq, out, factory = _harvester(tmp_path, [_resp(status=400, body=b"bad")])
+    deferred = h.harvest_row(urls=urls)
+    assert deferred == []
+    assert len(factory.connections) == 1                 # NO base fallback GET
+    assert dq.rows[0]["reason_code"] == "metadata-4xx"
+
+
+def test_bare_base_fallback_off_host_redirect_refused(tmp_path):
+    """/metadata 400s; the base GET 30x-redirects OFF-host -> refused on the resolved
+    final URL (the off-host body is never stored/deferred), flagged
+    metadata-off-host-redirect."""
+    redirect = FakeResponse(status=302,
+                            headers={"Location": "https://evil.other/index"}, body=b"")
+    h, dq, out, factory = _harvester(
+        tmp_path, [_resp(status=400, body=b"bad"), redirect, _resp(index_bytes())])
+    deferred = h.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+    assert dq.rows[0]["reason_code"] == "metadata-off-host-redirect"
 
 
 # =========================================================================== #

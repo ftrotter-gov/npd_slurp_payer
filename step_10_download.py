@@ -507,12 +507,19 @@ class FhirTarget:
     probe_is_document: True when probe_url is the row URL itself (a concrete doc),
                so a non-CapabilityStatement body is a doc-crawl candidate rather
                than a hard flag+skip.
+    bare_base_fallback: set True at runtime (WI-2b) when the synthesized
+               `{base}/metadata` probe 4xx'd and the harvester recovered by GETting
+               the bare base itself; like probe_is_document, it makes a
+               non-CapabilityStatement/non-Bundle body a doc-crawl candidate (a
+               static index/url-list server that answers on the base, not /metadata)
+               rather than a hard flag+skip.
     """
 
     base_url: str
     probe_url: str
     explicit_endpoints: Dict[str, str] = field(default_factory=dict)
     probe_is_document: bool = False
+    bare_base_fallback: bool = False
 
     @staticmethod
     def _split(url: str) -> Tuple[Any, List[str]]:
@@ -1225,9 +1232,11 @@ class FhirHarvester:
             return self._harvest_capability(target=target, cs=doc, urls=urls)
         if rt == "Bundle":
             return self._harvest_bundle(target=target, urls=urls)
-        if target.probe_is_document:
-            # A "FHIR JSON"-labeled concrete document that is neither a
-            # CapabilityStatement nor a Bundle is a url-list / index -> doc-crawl.
+        if target.probe_is_document or target.bare_base_fallback:
+            # Either a "FHIR JSON"-labeled concrete document, or a bare base whose
+            # /metadata 4xx'd and answered on the base itself (WI-2b recovery):
+            # neither a CapabilityStatement nor a Bundle -> it is a url-list / index,
+            # so defer the base/URL to the doc-crawl (recovers static-index payers).
             logging.info(
                 f"FHIR-labeled document is not a directory; deferring to doc-crawl: {urls}")
             return list(urls)
@@ -1263,6 +1272,21 @@ class FhirHarvester:
                 reason = "auth-gated"
             elif "400" in msg or "404" in msg:
                 reason = "metadata-4xx"
+            # WI-2b recovery: a bare base whose SYNTHESIZED `/metadata` returns a
+            # clean 400/404 is frequently a static index/url-list server that
+            # answers on the base itself. GET the base ONCE (same hardened fetcher:
+            # SSRF pin, byte cap, :443 already verified since base shares the probe
+            # host:port) and hand its body to content-sniff. NEVER for a concrete
+            # document (already GET'd its own URL), an authoritative explicit-
+            # endpoint list, or an auth-gated (401/403) source.
+            if (reason == "metadata-4xx"
+                    and not target.probe_is_document
+                    and not target.explicit_endpoints):
+                recovered = self._probe_bare_base_fallback(
+                    target=target, urls=urls, scratch=scratch)
+                if recovered is not None:
+                    return recovered
+                return None  # fallback recorded its own data-quality row
             self._dq.add(url=urls[0], probe_url=target.probe_url,
                          reason_code=reason, detail=msg)
             return None
@@ -1293,6 +1317,72 @@ class FhirHarvester:
                 scratch.unlink()
             except FileNotFoundError:
                 pass
+        return data
+
+    # -- probe fallback (WI-2b) ----------------------------------------------
+    def _probe_bare_base_fallback(
+            self, *, target: "FhirTarget", urls: List[str],
+            scratch: Path) -> Optional[bytes]:
+        """Recovery for a bare base whose synthesized `{base}/metadata` returned a
+        clean 400/404: GET the base ONCE through the SAME hardened fetcher (SSRF
+        resolution + pinning, byte cap, redirect re-validation per hop) and return
+        its bytes for content-sniff, or None (with a data-quality row) on any
+        refusal/unreachability. Sets `target.bare_base_fallback` on success so a
+        non-CapabilityStatement/non-Bundle body defers to doc-crawl (a static
+        index/url-list) instead of flag+skip. ZERO resource GETs happen here."""
+        try:
+            result = self._fetch(url=target.base_url, dest=scratch)
+        except UnsafeTargetError as e:
+            logging.error(
+                f"Refused (unsafe FHIR base fallback target): "
+                f"{_sanitize_log(target.base_url)} - {e}")
+            self._dq.add(url=urls[0], probe_url=target.base_url,
+                         reason_code="unsafe-target", detail=str(e))
+            return None
+        except OversizeError as e:
+            self._dq.add(url=urls[0], probe_url=target.base_url,
+                         reason_code="metadata-oversize",
+                         detail=f"base-fallback: {e}")
+            return None
+        except FetchError as e:
+            # The base is unreachable too -> the source is genuinely dead, not a
+            # recoverable static index. Keep the original metadata-4xx verdict.
+            self._dq.add(url=urls[0], probe_url=target.base_url,
+                         reason_code="metadata-4xx",
+                         detail=f"base-fallback: {e}")
+            return None
+
+        # Same-host redirect pin on the RESOLVED final URL (mirrors _probe): a base
+        # that 30x-redirects off-host must not be stored under this payer's tree.
+        if self._config.same_host:
+            base_host = urlparse(target.base_url).hostname
+            final_host = urlparse(result.final_url).hostname
+            if final_host != base_host:
+                logging.error(
+                    f"FHIR base fallback redirected off-host: "
+                    f"{_sanitize_log(result.final_url)}; refusing")
+                try:
+                    scratch.unlink()
+                except FileNotFoundError:
+                    pass
+                self._dq.add(url=urls[0], probe_url=target.base_url,
+                             reason_code="metadata-off-host-redirect",
+                             detail=_sanitize_log(result.final_url))
+                return None
+
+        try:
+            data = scratch.read_bytes()
+        finally:
+            try:
+                scratch.unlink()
+            except FileNotFoundError:
+                pass
+        # The base itself served the body, so repoint the probe at it: the Bundle
+        # path re-fetches `probe_url` as page 1 (the /metadata URL 400'd and must
+        # never be re-hit), and the same-host pin then keys off the real source URL.
+        # The CapabilityStatement path builds endpoints from base_url, unaffected.
+        target.probe_url = target.base_url
+        target.bare_base_fallback = True
         return data
 
     # -- CapabilityStatement path (WI-3/4/5/6/7) ------------------------------

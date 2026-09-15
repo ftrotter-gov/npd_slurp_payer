@@ -15,3 +15,14 @@ payer_split_data/
 payer_raw_data_cache_canary/
 payer_split_data_canary/
 payer_url_list_canary.csv
+# Any raw/split cache or canary variant (e.g. the *_4xx canary subset) -- harvested
+# payer-directory data + provenance output are cache, NOT repo content, and must
+# never land in this public/CC0 repo regardless of the suffix used.
+payer_raw_data_cache*/
+payer_split_data*/
+payer_url_list_canary*.csv
+# Manual harvest scratch: /.well-known probe dumps and skipped-source snapshots.
+wellknown_probe_out/
+_hxprod_skipped_*/
+# Local working seed list (operator scratch; the committed seed is payer_url_list.csv).
+payer_url_list_active.csv
