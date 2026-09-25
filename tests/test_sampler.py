@@ -113,6 +113,28 @@ def test_sampler_never_raises_on_garbage(caplog):
     assert len(_gx_lines(caplog.records)) == 1
 
 
+def test_sample_every_n_zero_disables_and_never_accumulates(caplog):
+    """sample_every_n<=0 is a TRUE no-op: no [GX sample] line ever (not on cadence,
+    not on flush), and crucially no unbounded accumulation -- observe() must not
+    grow the internal batch. This is the switch used to turn the leaky per-batch GX
+    context off on the very large split; regression guard for the OOM/thread-leak
+    fix (2026-09-25)."""
+    good = {"npi": "1234567893", "type": "Individual", "plans": ["a"],
+            "maPlanId": "H1234-001-002"}
+    for n in (0, -1):
+        s = ValidationSampler(sample_every_n=n, step="unit")
+        with caplog.at_level(logging.INFO):
+            for i in range(1000):     # far exceeds any sane cadence
+                s.observe(data=_wrap(good), classification="machine-readable-json",
+                          source=f"pay.example.org/{i}")
+            s.flush()
+        assert _gx_lines(caplog.records) == [], f"disabled sampler emitted a line (n={n})"
+        # No accumulation: the batch stays empty regardless of how many observed.
+        assert s._batch == [], f"disabled sampler accumulated records (n={n})"
+        assert s._count == 0, f"disabled sampler counted records (n={n})"
+        caplog.clear()
+
+
 # --------------------------------------------------------------------------- #
 # F21 -- the sampler fires during the REAL Steps 20 and 30.
 # --------------------------------------------------------------------------- #

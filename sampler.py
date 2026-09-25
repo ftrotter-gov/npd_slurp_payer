@@ -24,6 +24,17 @@ allowed set, maPlanId format). No DuckDB round-trip in the hot path.
 
 import json
 import logging
+import os
+
+# Disable Great Expectations' anonymous usage-statistics reporter BEFORE gx is
+# ever imported. In GX 0.18 each get_context() spins up a usage-stats handler
+# (background thread); the advisory sampler creates a fresh ephemeral context on
+# a cadence over a multi-million-record crawl, so those threads accumulate until
+# the process hits the OS thread ceiling and raises "can't start new thread" --
+# which then also kills the split's real S3-PUT threads (fatal exit 1, observed
+# 2026-09-24/25 on a full-cache split, ~4578 leaked before the crash). Turning
+# usage stats off removes that per-context thread. Must be set pre-import.
+os.environ.setdefault("GE_USAGE_STATS", "FALSE")
 
 # GX 0.18 supports Python 3.10-3.13 only; on 3.14+ the sampler skips GX cleanly.
 from pyversion_guard import is_supported_python
@@ -46,11 +57,20 @@ class ValidationSampler:
         """Record item(s); every Nth item triggers a validation batch. A raw MRJSON
         list yields one record PER entry (see _extract_records), so bad values in
         later entries also reach the signal. Only the few fields the fixed subset
-        checks are kept (never the full payload), so the batch stays lightweight."""
+        checks are kept (never the full payload), so the batch stays lightweight.
+
+        A non-positive sample_every_n DISABLES the sampler entirely: no records are
+        accumulated and no GX runs. This is a true no-op (crucial -- accumulating
+        without ever draining would grow _batch unbounded over a long crawl), used
+        to switch the advisory in-line signal off on the very large split where
+        per-batch GX context creation is too costly (Step 40 remains the full
+        validation suite)."""
+        if self._n <= 0:
+            return
         for rec in self._extract_records(data=data, source=source):
             self._count += 1
             self._batch.append(rec)
-            if self._n > 0 and self._count % self._n == 0:
+            if self._count % self._n == 0:
                 self._run_batch()
 
     def _extract_records(self, *, data: bytes, source: str) -> list:

@@ -202,9 +202,16 @@ def _resume_run_id() -> str:
     """A per-invocation token that namespaces this run's checkpoint parts so a
     resubmit never collides with the prior (killed) run's parts, while the
     done-set still UNIONS across every run's parts (so it resumes). Batch injects
-    AWS_BATCH_JOB_ID (unique per job); fall back to a uuid for local runs."""
+    AWS_BATCH_JOB_ID, but that is the SAME across a job's retry ATTEMPTS -- two
+    attempts of one job would reuse identical part base names (w0.000000, ...) and
+    the later attempt would overwrite the earlier's done-marker/lineage pair. So we
+    always append a short random token: uniqueness across attempts AND runs. The
+    done-set unioning is unaffected (it reads every marker regardless of run_id),
+    so more-unique names only ever help. Fall back to a pure uuid for local runs."""
     import uuid
-    return os.getenv("AWS_BATCH_JOB_ID") or f"local-{uuid.uuid4().hex[:12]}"
+    salt = uuid.uuid4().hex[:8]
+    job = os.getenv("AWS_BATCH_JOB_ID")
+    return f"{job}.{salt}" if job else f"local-{salt}"
 
 
 def _part_base(rel_path: str) -> str:
