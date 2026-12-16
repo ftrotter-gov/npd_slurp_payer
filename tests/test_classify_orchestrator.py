@@ -3,9 +3,11 @@ and preservation of Step-10's URLParser invalid-URL halt + excluded domains."""
 
 import csv
 
+import boto3
 import pytest
+from moto import mock_aws
 
-from storage import LocalDirBackend
+from storage import LocalDirBackend, S3Backend
 from step_20_classify import ClassifyOrchestrator
 from step_10_download import URLParser, ExcludedDomains
 
@@ -51,6 +53,41 @@ def test_a1_classification_report_idempotent(raw_mirror, tmp_path):
     assert len(rows2) == 5, "re-run must not append duplicate classification rows"
     paths = [r["raw_path"] for r in rows2]
     assert len(paths) == len(set(paths)), "re-run must not duplicate any raw_path"
+
+
+# --- RAW_BACKEND=s3: Step 20 reads the raw mirror from S3 --------------------
+@mock_aws
+def test_classify_reads_raw_from_s3(raw_mirror, tmp_path, monkeypatch):
+    """With RAW_BACKEND=s3, Step 20 iterates + reads the raw mirror from S3 and
+    produces the SAME classification as the local walk (the companion-gap fix)."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw-test")
+    # Seed S3 with the exact raw_mirror content under the "raw" store prefix.
+    raw_s3 = S3Backend(bucket="payer-raw-test", prefix="raw", client=client)
+    for path in sorted(raw_mirror.rglob("*")):
+        if path.is_file():
+            raw_s3.write(rel_path=path.relative_to(raw_mirror).as_posix(),
+                         data=path.read_bytes())
+
+    monkeypatch.setenv("RAW_BACKEND", "s3")
+    monkeypatch.setenv("RAW_S3_BUCKET", "payer-raw-test")
+    monkeypatch.setenv("RAW_S3_PREFIX", "raw")
+
+    split_root = tmp_path / "split"
+    backend = LocalDirBackend(root=str(split_root))
+    # raw_root is unused under RAW_BACKEND=s3 (bucket/prefix come from env).
+    counts = ClassifyOrchestrator.run(
+        raw_root="unused-under-s3", split_backend=backend,
+        report_rel_path="classification.csv", sample_every_n=500)
+
+    assert counts["fhir-plannet"] == 2
+    assert counts["machine-readable-json"] == 1
+    assert counts["index"] == 1
+    assert counts["other"] == 1
+    rows = list(csv.DictReader((split_root / "classification.csv").open()))
+    assert len(rows) == 5
+    bundle = [r for r in rows if r["raw_path"].endswith("bundle.json")][0]
+    assert bundle["source_url"] == "https://example.org/data/bundle.json"
 
 
 # --- preserved Step-10 behavior ----------------------------------------------

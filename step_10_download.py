@@ -13,14 +13,17 @@ Uses a modular design with static methods for maintainability and testability.
 import argparse
 import csv
 import hashlib
+import io
 import json
 import logging
 import re
 import shutil
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Set, Tuple, Optional, Any
 from urllib.parse import urlparse, urljoin, urlunparse, parse_qsl, urlencode
@@ -293,10 +296,11 @@ class URLParser:
     """Handles parsing and validation of URLs from CSV and JSON files."""
     
     @staticmethod
-    def parse_rows(*, csv_path: str) -> List[Tuple[List[str], str]]:
+    def parse_rows(*, csv_path: str) -> List[Tuple[List[str], str, str]]:
         """
-        Parse the CSV into per-row (urls, response_format) tuples, preserving row
-        grouping so Step 10 can ROUTE each row by its 'Response Format' (WI-1): a
+        Parse the CSV into per-row (urls, response_format, contract_id) tuples,
+        preserving row grouping so Step 10 can ROUTE each row by its 'Response
+        Format' (WI-1): a
         "FHIR JSON" row goes to the FHIR Plan-Net harvester, everything else
         (blank, "Machine-readable JSON", any *index* label) to the legacy
         doc-crawl. A row's space-separated URLs stay together as ONE unit because a
@@ -309,12 +313,14 @@ class URLParser:
         OPTIONAL; when absent every row is treated as doc-crawl (legacy behavior).
 
         Returns:
-            List of (urls, response_format) for every row with >=1 URL.
+            List of (urls, response_format, contract_id) for every row with >=1 URL.
+            contract_id is the seed's 'Contract ID' column (the HPMS payer id), or ""
+            when the seed has no such column, so a flagged URL traces to the payer.
 
         Raises:
             ValueError: missing 'URL' column, or an invalid URL value.
         """
-        rows: List[Tuple[List[str], str]] = []
+        rows: List[Tuple[List[str], str, str]] = []
 
         with open(csv_path, 'r', encoding='utf-8') as f:
             reader = csv.DictReader(f)
@@ -325,6 +331,7 @@ class URLParser:
             for line_num, row in enumerate(reader, start=2):  # Start at 2 to account for header
                 url_column = row.get('URL', '').strip()
                 response_format = (row.get('Response Format') or '').strip()
+                contract_id = (row.get('Contract ID') or '').strip()
 
                 # Skip empty URL columns
                 if not url_column:
@@ -347,7 +354,7 @@ class URLParser:
                     row_urls.append(url_part)
 
                 if row_urls:
-                    rows.append((row_urls, response_format))
+                    rows.append((row_urls, response_format, contract_id))
 
         return rows
 
@@ -368,7 +375,7 @@ class URLParser:
             ValueError: If a URL column contains invalid content
         """
         urls: List[str] = []
-        for row_urls, _response_format in URLParser.parse_rows(csv_path=csv_path):
+        for row_urls, _response_format, _contract_id in URLParser.parse_rows(csv_path=csv_path):
             urls.extend(row_urls)
         return urls
     
@@ -681,10 +688,22 @@ class PlanNetDiscriminator:
         return PlanNetVerdict(False, "not-plannet-no-ig-no-search-set", search_types)
 
 
+# Per-component filesystem name limit (NAME_MAX). 255 bytes on ext4/xfs/overlayfs
+# (the Fargate task volume). A doc-crawl link extracted from a hostile/broken index
+# can carry a path segment far longer than this (e.g. a full paragraph of website
+# prose mis-encoded as a filename); composing it and touching the filesystem raises
+# OSError(ENAMETOOLONG, errno 36). We reject such segments at composition time so
+# the per-URL catch sites skip+continue instead of one bad link aborting the whole
+# multi-host harvest.
+MAX_PATH_SEGMENT_BYTES = 255
+
+
 class UnsafePathError(Exception):
-    """A URL composed to a filesystem path that escapes the output root (path
-    traversal via `..`, an absolute/separator-bearing segment, or a resolved path
-    outside the root). Callers fail-closed per-URL: log + continue, never crash."""
+    """A URL composed to a filesystem path that cannot be safely/writably created:
+    it escapes the output root (path traversal via `..`, an absolute/separator-
+    bearing segment, or a resolved path outside the root), or it carries a segment
+    longer than the filesystem's per-component limit (NAME_MAX). Callers fail-closed
+    per-URL: log + continue, never crash."""
 
 
 class FileSystemManager:
@@ -748,6 +767,14 @@ class FileSystemManager:
                     or '/' in seg or '\\' in seg or '\x00' in seg):
                 raise UnsafePathError(
                     f"refusing unsafe path segment {seg!r} derived from URL {url!r}")
+            # NAME_MAX: an over-long segment is un-storable -- creating/writing it
+            # would raise OSError(ENAMETOOLONG). Reject here so the per-URL catch
+            # skips it, rather than letting the OSError escape to the fatal handler
+            # and abort every other host's harvest.
+            if len(seg.encode('utf-8', 'surrogatepass')) > MAX_PATH_SEGMENT_BYTES:
+                raise UnsafePathError(
+                    f"refusing un-storable path segment ({len(seg)} chars > "
+                    f"{MAX_PATH_SEGMENT_BYTES}-byte NAME_MAX) derived from URL {url!r}")
 
         root = Path(output_dir)
         dest = root.joinpath(*segments)
@@ -874,9 +901,15 @@ class URLNormalizer:
 class PolitenessGate:
     """
     Per-host politeness: serialize requests to a host and enforce a minimum delay
-    between them, so the crawler does not hammer any single payer origin. The
-    orchestrator is single-threaded, so per-host serialization is inherent; this
-    adds the configurable inter-request spacing.
+    between them, so the crawler does not hammer any single payer origin.
+
+    Thread-safe (HARVEST_HOST_WORKERS>1): each host has its OWN lock, so requests
+    to the SAME host serialize and observe the inter-request spacing exactly as in
+    a single-threaded run, while requests to DIFFERENT hosts proceed concurrently
+    (the per-host sleep is never held under the shared guard). The host-parallel
+    harvest additionally routes each host to a single worker, so same-host
+    contention here is nil -- the per-host lock is a correctness backstop, not a
+    hot path. With one worker the timing math is identical to the prior version.
     """
 
     def __init__(self, *, delay_seconds: float = 1.0, sleep=time.sleep,
@@ -885,18 +918,32 @@ class PolitenessGate:
         self._last: dict = {}
         self._sleep = sleep
         self._clock = clock
+        self._guard = threading.Lock()      # protects _last / _hlocks mutation
+        self._hlocks: dict = {}             # host -> per-host Lock
+
+    def _host_lock(self, host: str) -> threading.Lock:
+        with self._guard:
+            lock = self._hlocks.get(host)
+            if lock is None:
+                lock = threading.Lock()
+                self._hlocks[host] = lock
+            return lock
 
     def wait(self, *, host: str) -> None:
         if self._delay <= 0 or not host:
-            self._last[host] = self._clock()
+            with self._guard:
+                self._last[host] = self._clock()
             return
-        now = self._clock()
-        last = self._last.get(host)
-        if last is not None:
-            elapsed = now - last
-            if elapsed < self._delay:
-                self._sleep(self._delay - elapsed)
-        self._last[host] = self._clock()
+        # Per-host lock so same-host requests serialize (and space out) without
+        # blocking other hosts; the sleep happens OUTSIDE the shared guard.
+        with self._host_lock(host):
+            now = self._clock()
+            last = self._last.get(host)
+            if last is not None:
+                elapsed = now - last
+                if elapsed < self._delay:
+                    self._sleep(self._delay - elapsed)
+            self._last[host] = self._clock()
 
 
 class Downloader:
@@ -962,8 +1009,38 @@ class DataQualityReport:
     under the raw root) and holds NO PII -- URLs and reason codes only.
     """
 
-    COLUMNS = ["url", "probe_url", "reason_code", "detail"]
+    # url/probe_url/reason_code/detail are the original invariant (URLs + reason
+    # codes only, NO PII). source_host/timestamp/http_status/contract_id were added
+    # so the operator can chase a payer: which host, when, what HTTP status, and the
+    # HPMS contract id from the seed. source_host is derived from `url`, timestamp
+    # from the injected clock, contract_id from the per-thread harvest context; only
+    # http_status is passed explicitly (and only where a status is actually known).
+    COLUMNS = ["url", "probe_url", "reason_code", "detail",
+               "source_host", "timestamp", "http_status", "contract_id"]
+    # Canonical single-writer key (unsharded runs, and the merge target). In a
+    # sharded AWS Batch ARRAY run the 16 children would all write this one key and
+    # clobber one another (last-writer-wins => 15/16 of the payer-chase rows lost),
+    # so each child writes its OWN per-index key under DQ_SHARDS_DIR instead; a
+    # post-run merge folds them back into REL_PATH. Mirrors how Step 20/30 reports
+    # are per-shard under `_shards/` (see mirror_paths.iter_mirror_rel_paths).
     REL_PATH = "_harvest/data_quality_report.csv"
+    DQ_SHARDS_DIR = "_harvest/_dq_shards"
+
+    @staticmethod
+    def resolve_rel_path() -> str:
+        """The DQ report rel_path for THIS process: the canonical REL_PATH normally,
+        or a per-index shard key `_harvest/_dq_shards/data_quality_report.<i>.csv`
+        when running as a Batch array shard (SHARD_PREFIX set + a valid array index),
+        matching go.py's array-mode seed selection so shard reports never collide."""
+        prefix = os.getenv("SHARD_PREFIX")
+        index = os.getenv("AWS_BATCH_JOB_ARRAY_INDEX")
+        if prefix and index is not None:
+            try:
+                int(index)
+            except ValueError:
+                return DataQualityReport.REL_PATH
+            return f"{DataQualityReport.DQ_SHARDS_DIR}/data_quality_report.{index}.csv"
+        return DataQualityReport.REL_PATH
 
     @staticmethod
     def _csv_safe(value: Any) -> str:
@@ -977,36 +1054,89 @@ class DataQualityReport:
             return "'" + s
         return s
 
-    def __init__(self):
+    def __init__(self, *, now=None):
         self._rows: List[dict] = []
+        self._lock = threading.Lock()  # add() is multi-producer under host-parallel
+        # Per-thread harvest context so `contract_id` flows to add() without
+        # threading it through ~20 call sites. thread-local because one shared
+        # harvester services DISTINCT hosts on DISTINCT worker threads under
+        # HARVEST_HOST_WORKERS>1 -- a plain attribute would cross-contaminate.
+        self._ctx = threading.local()
+        # Injectable clock (returns the timestamp string) so the resume/idempotency
+        # tests stay deterministic; production uses real UTC wall-clock. Introducing
+        # a timestamp DELIBERATELY breaks byte-identical-across-different-runs (the
+        # operator wants to know WHEN a URL failed); within-run and across-resume
+        # determinism is preserved because a row is stamped ONCE at add() time and
+        # the replay path carries the original timestamp through.
+        self._now = now or (lambda: datetime.now(timezone.utc).isoformat())
+        # Where THIS process writes its report -- per-shard in an array run so the
+        # 16 children don't clobber the single canonical key (merged post-run).
+        self._rel_path = self.resolve_rel_path()
 
-    def add(self, *, url: str, probe_url: str, reason_code: str, detail: str = "") -> None:
-        self._rows.append({
-            "url": url, "probe_url": probe_url,
-            "reason_code": reason_code, "detail": detail,
-        })
+    def set_context(self, *, contract_id: str = "") -> None:
+        """Set the current thread's harvest context. Call once at the top of a
+        source's harvest so every add() on this thread inherits its contract_id."""
+        self._ctx.contract_id = contract_id or ""
+
+    def _ctx_contract_id(self) -> str:
+        return getattr(self._ctx, "contract_id", "")
+
+    def add(self, *, url: str, probe_url: str, reason_code: str, detail: str = "",
+            http_status=None, source_host=None, contract_id=None,
+            timestamp=None) -> None:
+        # Derive the enrichment columns unless the caller supplied them (the resume
+        # replay passes the ORIGINAL stored values so a resumed report matches an
+        # uninterrupted one exactly). `None` means "derive"; "" is a real value kept
+        # as-is (e.g. an unparseable URL has no host).
+        host = source_host if source_host is not None else (urlparse(url).hostname or "")
+        ts = timestamp if timestamp is not None else self._now()
+        cid = contract_id if contract_id is not None else self._ctx_contract_id()
+        with self._lock:
+            self._rows.append({
+                "url": url, "probe_url": probe_url,
+                "reason_code": reason_code, "detail": detail,
+                "source_host": host, "timestamp": ts,
+                "http_status": "" if http_status is None else http_status,
+                "contract_id": cid,
+            })
 
     @property
     def rows(self) -> List[dict]:
         return list(self._rows)
 
-    def write(self, *, output_dir: str) -> Optional[Path]:
-        """Truncate-and-write the report. No-op (and removes any stale report) when
-        no rows were flagged, so a clean run leaves no misleading file."""
-        path = Path(output_dir) / self.REL_PATH
+    def _render_csv(self) -> bytes:
+        """Render the report to CSV bytes ONCE so the local file and the S3 mirror
+        are byte-identical. csv writes CRLF line terminators; kept as-is."""
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=self.COLUMNS)
+        writer.writeheader()
+        for row in self._rows:
+            writer.writerow({k: self._csv_safe(row.get(k, "")) for k in self.COLUMNS})
+        return buf.getvalue().encode("utf-8")
+
+    def write(self, *, output_dir: str, raw_backend=None) -> Optional[Path]:
+        """Truncate-and-write the report to local disk AND (when given) mirror it to
+        the raw backend so it SURVIVES a Fargate run -- previously it was written to
+        the container's ephemeral disk only and discarded on exit. No-op (and removes
+        any stale report on BOTH layers) when no rows were flagged, so a clean run
+        leaves no misleading file in S3 either."""
+        path = Path(output_dir) / self._rel_path
         if not self._rows:
-            # A clean run must not leave a stale (now false) report behind.
+            # A clean run must not leave a stale (now false) report behind -- locally
+            # or in the raw bucket (S3Backend.delete is idempotent).
             try:
                 path.unlink()
             except FileNotFoundError:
                 pass
+            if raw_backend is not None:
+                raw_backend.delete(rel_path=self._rel_path)
             return None
+        data = self._render_csv()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=self.COLUMNS)
-            writer.writeheader()
-            for row in self._rows:
-                writer.writerow({k: self._csv_safe(row.get(k, "")) for k in self.COLUMNS})
+        with open(path, "wb") as f:
+            f.write(data)
+        if raw_backend is not None:
+            raw_backend.write(rel_path=self._rel_path, data=data)
         logging.info(f"Data-quality report: {len(self._rows)} flagged row(s) -> {path}")
         return path
 
@@ -1043,6 +1173,11 @@ class _HarvestCheckpoint:
     endpoints: Dict[str, str]
     progress: Dict[str, dict] = field(default_factory=dict)
     consumed_bytes: int = 0
+    # Fargate-retry resume: when the raw layer is S3 (RAW_BACKEND=s3), the sidecar
+    # is ALSO mirrored to the raw bucket at `rel_path` so an attempt-2 container on
+    # fresh ephemeral disk can rehydrate it. None/empty => local-only (unchanged).
+    backend: Any = None
+    rel_path: Optional[str] = None
 
     @staticmethod
     def compute_fingerprint(*, endpoints: Dict[str, str], page_count: int) -> str:
@@ -1055,10 +1190,13 @@ class _HarvestCheckpoint:
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     @classmethod
-    def load(cls, *, path: Path) -> Optional["_HarvestCheckpoint"]:
+    def load(cls, *, path: Path, backend=None,
+             rel_path: Optional[str] = None) -> Optional["_HarvestCheckpoint"]:
         """Load a checkpoint, or return None on a missing / unreadable / corrupt /
         schema-incomplete file (never raises -- a bad checkpoint just means 'no
-        resume', i.e. a fresh restart)."""
+        resume', i.e. a fresh restart). `backend`/`rel_path` are carried onto the
+        returned object so its subsequent save()/delete() mirror to the raw
+        backend (S3) as well as local disk."""
         path = Path(path)
         try:
             data = json.loads(path.read_bytes())
@@ -1076,6 +1214,8 @@ class _HarvestCheckpoint:
                 # Additive accounting state: a pre-schema checkpoint has no
                 # consumed_bytes -> treat as 0 (never raise).
                 consumed_bytes=int(data.get("consumed_bytes") or 0),
+                backend=backend,
+                rel_path=rel_path,
             )
         except (KeyError, TypeError, ValueError):
             return None
@@ -1106,19 +1246,27 @@ class _HarvestCheckpoint:
     def save(self) -> None:
         """Atomically persist (tmp write + os.replace) so a mid-write failure leaves
         the prior checkpoint intact; a clean write leaves the new one. Deterministic
-        (sorted keys, no wall-clock) for a byte-stable round-trip."""
+        (sorted keys, no wall-clock) for a byte-stable round-trip. When a raw backend
+        is attached (RAW_BACKEND=s3) the SAME bytes are mirrored to S3 -- a single
+        versioned put_object is atomic per key, so the tmp-rename dance is local-only."""
+        payload = json.dumps(self._to_dict(), indent=2, sort_keys=True)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_name(self.path.name + ".tmp")
-        tmp.write_text(
-            json.dumps(self._to_dict(), indent=2, sort_keys=True), encoding="utf-8")
+        tmp.write_text(payload, encoding="utf-8")
         os.replace(tmp, self.path)
+        if self.backend is not None and self.rel_path:
+            self.backend.write(rel_path=self.rel_path, data=payload.encode("utf-8"))
 
     def delete(self) -> None:
-        """Remove the checkpoint (ignore an already-absent file)."""
+        """Remove the checkpoint (ignore an already-absent file) from local disk and,
+        when attached, from the raw backend (S3) so a completed source is not
+        rehydrated on a later Fargate retry."""
         try:
             self.path.unlink()
         except FileNotFoundError:
             pass
+        if self.backend is not None and self.rel_path:
+            self.backend.delete(rel_path=self.rel_path)
 
 
 class FhirHarvester:
@@ -1153,6 +1301,11 @@ class FhirHarvester:
         self._freshness_days = freshness_days
         self._politeness = politeness
         self._raw_backend = raw_backend
+        # Per-thread current-source context (the seed's contract id) so the manifest
+        # can record it without threading contract_id through the harvest call chain.
+        # thread-local: one shared harvester services distinct hosts on distinct
+        # worker threads under HARVEST_HOST_WORKERS>1.
+        self._row_ctx = threading.local()
         # N4: cumulative bytes written for the source currently being harvested
         # (reset at the start of each source); harvest stops when the budget is hit.
         self._budget_left = config.max_source_bytes
@@ -1172,10 +1325,17 @@ class FhirHarvester:
             user_agent=base._user_agent, connection_factory=base._connection_factory)
 
     # -- public entry ---------------------------------------------------------
-    def harvest_row(self, *, urls: List[str]) -> List[str]:
+    def harvest_row(self, *, urls: List[str], contract_id: str = "") -> List[str]:
         """Harvest one FHIR JSON row. Returns a list of URLs to DEFER to the
         doc-crawl (a mislabeled index/url-list), or [] when the row was harvested
-        or flagged+skipped."""
+        or flagged+skipped. `contract_id` is the seed's HPMS Contract ID, recorded
+        on any data-quality rows and in the manifest so a flagged URL can be traced
+        back to the payer."""
+        # Publish this source's contract id to (a) the DQ report, so every add() on
+        # this thread inherits it, and (b) this harvester's per-thread context, read
+        # by _write_manifest. Set FIRST so even an immediate flag+return carries it.
+        self._dq.set_context(contract_id=contract_id)
+        self._row_ctx.contract_id = contract_id or ""
         target = FhirTarget.derive(
             urls=urls, metadata_suffix=self._config.metadata_suffix)
 
@@ -1195,18 +1355,21 @@ class FhirHarvester:
                          reason_code="non-443-port", detail=f"port {probe_port}")
             return []
 
+        # Fargate-retry resume: rehydrate a fresh S3-mirrored checkpoint to local
+        # disk BEFORE the freshness/resume gates read it, so an attempt-2 container
+        # on fresh ephemeral disk resumes an in-flight source instead of restarting
+        # page 1. No-op under RAW_BACKEND=local or when a local sidecar exists.
+        self._hydrate_checkpoint(base_url=target.base_url)
+
         # WI-7 freshness: skip the whole source if its manifest is still fresh. A
         # fresh manifest means a prior harvest completed, so any leftover checkpoint
-        # is a stray -- unlink the sidecar FILE only (the pages are valid, referenced
-        # by the manifest; never scoped-delete them here).
+        # is a stray -- drop the sidecar (local + S3 mirror) only (the pages are
+        # valid, referenced by the manifest; never scoped-delete them here).
         manifest_path = self._manifest_path(base_url=target.base_url)
         if FileSystemManager.is_file_fresh(
                 filepath=manifest_path, freshness_days=self._freshness_days):
             logging.info(f"FHIR source fresh, skipping: {target.base_url}")
-            try:
-                self._checkpoint_path(base_url=target.base_url).unlink()
-            except FileNotFoundError:
-                pass
+            self._delete_checkpoint(base_url=target.base_url)
             return []
 
         # Probe the CapabilityStatement (or document) via the hardened fetcher.
@@ -1288,7 +1451,8 @@ class FhirHarvester:
                     return recovered
                 return None  # fallback recorded its own data-quality row
             self._dq.add(url=urls[0], probe_url=target.probe_url,
-                         reason_code=reason, detail=msg)
+                         reason_code=reason, detail=msg,
+                         http_status=getattr(e, "status", None))
             return None
 
         # F2 (#4): the fetcher follows redirects SSRF-safely per hop, but with no
@@ -1349,7 +1513,8 @@ class FhirHarvester:
             # recoverable static index. Keep the original metadata-4xx verdict.
             self._dq.add(url=urls[0], probe_url=target.base_url,
                          reason_code="metadata-4xx",
-                         detail=f"base-fallback: {e}")
+                         detail=f"base-fallback: {e}",
+                         http_status=getattr(e, "status", None))
             return None
 
         # Same-host redirect pin on the RESOLVED final URL (mirrors _probe): a base
@@ -1428,6 +1593,7 @@ class FhirHarvester:
         stale checkpoint's endpoints, then re-harvest from page 1). The checkpoint is
         deleted on clean completion, AFTER the manifest is written."""
         ckpt_path = self._checkpoint_path(base_url=target.base_url)
+        ckpt_rel = self._checkpoint_rel_path(base_url=target.base_url)
         fingerprint = _HarvestCheckpoint.compute_fingerprint(
             endpoints=endpoints, page_count=self._config.page_count)
 
@@ -1435,7 +1601,8 @@ class FhirHarvester:
         resume = False
         if self._config.resume and FileSystemManager.is_file_fresh(
                 filepath=ckpt_path, freshness_days=self._freshness_days):
-            loaded = _HarvestCheckpoint.load(path=ckpt_path)
+            loaded = _HarvestCheckpoint.load(
+                path=ckpt_path, backend=self._raw_backend, rel_path=ckpt_rel)
             if loaded is not None and loaded.fingerprint == fingerprint:
                 checkpoint = loaded
                 resume = True
@@ -1459,7 +1626,8 @@ class FhirHarvester:
                                 resource_types=set(endpoints) | old_types | stale_types)
             checkpoint = _HarvestCheckpoint(
                 path=ckpt_path, base_url=target.base_url, fingerprint=fingerprint,
-                endpoints=dict(endpoints), progress={})
+                endpoints=dict(endpoints), progress={},
+                backend=self._raw_backend, rel_path=ckpt_rel)
             checkpoint.save()
 
         # N4: per-source byte budget. On RESUME, carry over the bytes a prior
@@ -1489,7 +1657,13 @@ class FhirHarvester:
                         self._dq.add(
                             url=r.get("url", ""), probe_url=r.get("probe_url", ""),
                             reason_code=r.get("reason_code", ""),
-                            detail=r.get("detail", ""))
+                            detail=r.get("detail", ""),
+                            # Carry the ORIGINAL enrichment values so a resumed report
+                            # is byte-identical to an uninterrupted one (no re-stamp).
+                            source_host=r.get("source_host"),
+                            timestamp=r.get("timestamp"),
+                            http_status=r.get("http_status"),
+                            contract_id=r.get("contract_id"))
                     continue
                 # In-progress -> continue from the recorded cursor at page K+1.
                 # Pass the persisted DQ rows so _paginate can REPLAY this resource's
@@ -1588,7 +1762,12 @@ class FhirHarvester:
                     self._dq.add(
                         url=r.get("url", ""), probe_url=r.get("probe_url", ""),
                         reason_code=r.get("reason_code", ""),
-                        detail=r.get("detail", ""))
+                        detail=r.get("detail", ""),
+                        # Preserve the original enrichment values (no re-stamp).
+                        source_host=r.get("source_host"),
+                        timestamp=r.get("timestamp"),
+                        http_status=r.get("http_status"),
+                        contract_id=r.get("contract_id"))
             files: List[dict] = list(resume_files or [])
             url: Optional[str] = start_next_url
             page_idx = start_page_index
@@ -1675,7 +1854,8 @@ class FhirHarvester:
                         f"un-seeded: {_sanitize_log(endpoint_url)}")
                     self._dq.add(url=url, probe_url=endpoint_url,
                                  reason_code="count-unsupported-fell-back",
-                                 detail=str(e))
+                                 detail=str(e),
+                                 http_status=getattr(e, "status", None))
                     url = endpoint_url
                     try:
                         result = self._fetch(url=url, dest=dest)
@@ -1685,7 +1865,8 @@ class FhirHarvester:
                 if not fell_back:
                     logging.error(f"FHIR page fetch failed: {_sanitize_log(url)} - {e}")
                     self._dq.add(url=url, probe_url=endpoint_url,
-                                 reason_code="pagination-error", detail=str(e))
+                                 reason_code="pagination-error", detail=str(e),
+                                 http_status=getattr(e, "status", None))
                     page_idx -= 1
                     break
 
@@ -1857,6 +2038,54 @@ class FhirHarvester:
         return (Path(self._output_dir) / "_harvest" / "_checkpoint"
                 / (self._safe_name(base_url=base_url) + ".json"))
 
+    def _checkpoint_rel_path(self, *, base_url: str) -> str:
+        """The checkpoint sidecar path RELATIVE to output_dir -- the rel_path under
+        which it is mirrored to the raw backend (S3), matching the _publish_raw
+        convention so it lands beside the raw pages in the same bucket/prefix."""
+        return self._checkpoint_path(base_url=base_url).relative_to(
+            Path(self._output_dir)).as_posix()
+
+    def _hydrate_checkpoint(self, *, base_url: str) -> None:
+        """Fargate-retry resume (RAW_BACKEND=s3 only): an attempt-2 container starts
+        on FRESH ephemeral disk, so the local sidecar an interrupted attempt wrote is
+        gone -- only the S3 mirror survives. If the local sidecar is absent but a
+        FRESH one exists in the raw bucket, download it to disk so the existing local
+        resume path (is_file_fresh -> load -> truncate -> resume) runs UNCHANGED. A
+        stale S3 sidecar (older than the freshness window, by S3 LastModified) is left
+        alone -> fresh restart, matching local semantics. No-op when RAW_BACKEND=local
+        (backend is None) or a local sidecar already exists (local wins)."""
+        backend = self._raw_backend
+        if backend is None:
+            return
+        ckpt_path = self._checkpoint_path(base_url=base_url)
+        if ckpt_path.exists():
+            return
+        rel = self._checkpoint_rel_path(base_url=base_url)
+        mtime = backend.mtime(rel_path=rel)
+        if mtime is None:
+            return  # no mirrored checkpoint for this source
+        if datetime.now(timezone.utc) - mtime > timedelta(days=self._freshness_days):
+            return  # stale -> do not resume; let the source restart fresh
+        data = backend.read(rel_path=rel)
+        if data is None:
+            return
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ckpt_path.with_name(ckpt_path.name + ".tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, ckpt_path)
+
+    def _delete_checkpoint(self, *, base_url: str) -> None:
+        """Remove the checkpoint sidecar from BOTH local disk and the raw backend
+        (S3), so a stray/stale sidecar cannot be rehydrated on a later Fargate
+        retry. Idempotent on both layers."""
+        try:
+            self._checkpoint_path(base_url=base_url).unlink()
+        except FileNotFoundError:
+            pass
+        if self._raw_backend is not None:
+            self._raw_backend.delete(
+                rel_path=self._checkpoint_rel_path(base_url=base_url))
+
     def _truncate_resume_pages(self, *, base_url: str, resource_type: str,
                                checkpoint: "_HarvestCheckpoint") -> None:
         """On resume, drop any page files this resource wrote PAST its last
@@ -1909,10 +2138,9 @@ class FhirHarvester:
         if stale is not None and stale.endpoints:
             self._scoped_delete(base_url=base_url,
                                 resource_types=set(stale.endpoints))
-        try:
-            ckpt_path.unlink()
-        except FileNotFoundError:
-            pass
+        # Drop the sidecar on both layers (local + S3 mirror) so it cannot be
+        # rehydrated on a later Fargate retry of a source that no longer qualifies.
+        self._delete_checkpoint(base_url=base_url)
 
     def _write_manifest(self, *, target: "FhirTarget", files: List[dict],
                         response_format: str) -> Path:
@@ -1923,14 +2151,20 @@ class FhirHarvester:
             "host": parsed.netloc,
             "base_path": parsed.path.strip('/'),
             "base_url": target.base_url,
+            "contract_id": getattr(self._row_ctx, "contract_id", ""),
             "response_format": response_format,
             "files": sorted(
                 files, key=lambda f: (f["resource_type"], f["page_index"])),
         }
         path = self._manifest_path(base_url=target.base_url)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        data = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
+        path.write_bytes(data)
+        # Mirror to the raw backend (S3) so the manifest survives a Fargate run --
+        # same seam the raw pages and checkpoint sidecar already use.
+        if self._raw_backend is not None:
+            rel = path.relative_to(Path(self._output_dir)).as_posix()
+            self._raw_backend.write(rel_path=rel, data=data)
         logging.info(
             f"FHIR harvest manifest: {len(files)} page(s) -> {path}")
         return path
@@ -2070,31 +2304,88 @@ class DownloadOrchestrator:
             politeness=politeness, raw_backend=raw_backend)
         doc_crawl_urls: List[str] = []
         fhir_rows = 0
+
+        def _harvest_one(row_urls: List[str], contract_id: str = "") -> List[str]:
+            # F3: per-source blast-radius isolation. One source's uncaught failure
+            # (incl. RecursionError / MemoryError, both Exception subclasses) must
+            # NOT abort the other hosts or the doc-crawl: flag it in the
+            # data-quality report and continue. Shared across the serial and the
+            # host-parallel paths so both isolate failures identically.
+            # Publish the contract id on THIS thread so even a harvest_row that
+            # raises before its own set_context yields a harvest-error row tagged
+            # with the payer's contract id.
+            dq_report.set_context(contract_id=contract_id)
+            try:
+                return harvester.harvest_row(urls=row_urls, contract_id=contract_id)
+            except Exception as e:  # noqa: BLE001 - deliberate per-source barrier
+                src = row_urls[0] if row_urls else ""
+                logging.error(
+                    f"FHIR harvest crashed for {_sanitize_log(src)}; "
+                    f"skipping source, run continues: {e}")
+                dq_report.add(url=src, probe_url="",
+                              reason_code="harvest-error",
+                              detail=_sanitize_log(f"{type(e).__name__}: {e}"))
+                return []
+
+        def _host_key(row_urls: List[str]) -> str:
+            # Group rows by FHIR host EXACTLY as make_shards.py does (reuse
+            # FhirTarget.derive), so each host is handled by one worker and its
+            # per-host politeness spacing is preserved. A row whose base cannot be
+            # derived gets its own group keyed by the raw URL (harvest_row will
+            # flag it) -- it is never merged with a real host.
+            try:
+                base = FhirTarget.derive(
+                    urls=row_urls,
+                    metadata_suffix=fhir_config.metadata_suffix).base_url
+                return urlparse(base).netloc.lower() or (row_urls[0] if row_urls else "")
+            except Exception:  # noqa: BLE001 - malformed row falls into its own group
+                return row_urls[0] if row_urls else ""
+
+        # HARVEST_HOST_WORKERS>1 harvests DISTINCT hosts concurrently while keeping
+        # every request to a SINGLE host serial+polite (the safety argument
+        # make_shards.py makes for array shards, applied in-process). Default 1 =
+        # the original serial, interleaved-order loop (byte-identical output).
+        host_workers = ConfigLoader._get_int('HARVEST_HOST_WORKERS', 1)
         try:
-            for row_urls, response_format in rows:
-                if ResponseFormat.route(response_format=response_format) != ResponseFormat.FHIR:
-                    doc_crawl_urls.extend(row_urls)
-                    continue
-                fhir_rows += 1
-                # F3: per-source blast-radius isolation. One source's uncaught
-                # failure (incl. RecursionError / MemoryError, both Exception
-                # subclasses) must NOT abort the other ~182 hosts or the doc-crawl:
-                # flag it in the data-quality report and continue to the next row.
-                try:
-                    doc_crawl_urls.extend(harvester.harvest_row(urls=row_urls))
-                except Exception as e:  # noqa: BLE001 - deliberate per-source barrier
-                    src = row_urls[0] if row_urls else ""
-                    logging.error(
-                        f"FHIR harvest crashed for {_sanitize_log(src)}; "
-                        f"skipping source, run continues: {e}")
-                    dq_report.add(url=src, probe_url="",
-                                  reason_code="harvest-error",
-                                  detail=_sanitize_log(f"{type(e).__name__}: {e}"))
+            if host_workers <= 1:
+                for row_urls, response_format, contract_id in rows:
+                    if ResponseFormat.route(response_format=response_format) != ResponseFormat.FHIR:
+                        doc_crawl_urls.extend(row_urls)
+                        continue
+                    fhir_rows += 1
+                    doc_crawl_urls.extend(_harvest_one(row_urls, contract_id))
+            else:
+                # Partition rows: non-FHIR -> doc-crawl (row order); FHIR -> grouped
+                # by host (first-seen order preserved within each group). Each group
+                # entry carries (row_urls, contract_id) so the seed's contract id
+                # still tags flagged rows under host-parallel harvest.
+                fhir_groups: Dict[str, List[Tuple[List[str], str]]] = {}
+                for row_urls, response_format, contract_id in rows:
+                    if ResponseFormat.route(response_format=response_format) != ResponseFormat.FHIR:
+                        doc_crawl_urls.extend(row_urls)
+                        continue
+                    fhir_rows += 1
+                    fhir_groups.setdefault(_host_key(row_urls), []).append((row_urls, contract_id))
+
+                def _run_group(group_rows: List[Tuple[List[str], str]]) -> List[str]:
+                    out: List[str] = []
+                    for row_urls, contract_id in group_rows:
+                        out.extend(_harvest_one(row_urls, contract_id))
+                    return out
+
+                logging.info(
+                    f"Host-parallel harvest: {len(fhir_groups)} host(s) "
+                    f"across {host_workers} workers")
+                with ThreadPoolExecutor(max_workers=host_workers) as ex:
+                    for group_out in ex.map(_run_group, list(fhir_groups.values())):
+                        doc_crawl_urls.extend(group_out)
             logging.info(
                 f"Routed {fhir_rows} FHIR row(s); {len(doc_crawl_urls)} URL(s) to doc-crawl")
         finally:
             # Partial findings must survive a mid-run failure (F3): always write.
-            dq_report.write(output_dir=output_dir)
+            # Pass raw_backend so the report is mirrored to S3 -- on Fargate the
+            # local output_dir is ephemeral and vanishes when the task exits.
+            dq_report.write(output_dir=output_dir, raw_backend=raw_backend)
 
         # Phase 1: Download index files
         logging.info("\n" + "="*70)

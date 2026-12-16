@@ -54,6 +54,34 @@ python step_30_split.py    <raw_output_dir> <split_output_dir>
 python step_40_validate.py <split_output_dir>
 ```
 
+## Seed list (`payer_url_list.csv`) — provenance & refresh
+
+The Step-10 seed is a **comprehensive union**, rebuilt by `refresh_seed.py`, of three
+upstream files published by the Federated Payer Identifier project
+([`ftrotter-gov/FederatedPayerIdentifier`](https://github.com/ftrotter-gov/FederatedPayerIdentifier),
+`tools/seed_medicare_advantage/source_data/`) plus this repo's curated overrides:
+
+| Source | Contributes |
+|---|---|
+| `payer_url_list.csv` (upstream) | CMS MPF "Provider Directory URL" per MA contract (FHIR or machine-readable) |
+| `payer_fhir_api_url.csv` (upstream) | a **separate** dedicated FHIR API base per contract — often present even when the MPF URL is only a machine-readable index |
+| `curated_overrides.csv` (this repo) | hand-verified working endpoints: broken/index-only upstream URLs replaced with resolvable FHIR base/`metadata` endpoints; multi-endpoint payers expanded to explicit resource endpoints in one space-separated cell |
+
+**Merge semantics:** curated rows are emitted verbatim (a multi-URL FHIR cell is kept
+as one row — Step 10 routes it as that source's explicit resource endpoints, never
+exploded); every upstream URL not already covered by a curated row is then added;
+de-duplicated at the URL level; blank-URL contract rows are dropped. Per-URL lineage
+is written to `payer_url_list.provenance.csv`.
+
+```bash
+python refresh_seed.py                     # rebuild from upstream (GitHub) + curated_overrides.csv
+python refresh_seed.py --source-dir <dir>  # merge from an already-synced copy of source_data (offline)
+```
+
+The same upstream `source_data/` files are mirrored to Palantir/Foundry out-of-band by
+the `safe-github-data-copier` (source id `fpi-ma-seed-source-data`), so the raw upstream
+and this derived seed stay in lockstep. Public payer directory data only — no PII/PHI.
+
 ## Configuration
 
 Configuration is managed through `.env` (see `example.env` for the fully documented list). Key variables:
@@ -68,6 +96,11 @@ Configuration is managed through `.env` (see `example.env` for the fully documen
 - **Storage backends** — `RAW_BACKEND` / `SPLIT_BACKEND` = `local` | `s3` (see below).
 - **VALIDATION_SAMPLE_EVERY_N** — sampler cadence (default `500`).
 - **Step 40 (advisory validation)** — `VALIDATION_DUCKDB` (DuckDB file, default `<split>/_validation/payer_slurp.duckdb`), `GX_DATA_DOCS_DIR` (Data Docs output, default `<split>/_validation/gx_data_docs`), `INLAW_TESTS_DIR` (default `inlaw_tests`).
+- **Parallelism (all default `1` = the original serial paths; opt-in so tests + the canary stay byte-identical)** — each step scales inside a **single** Batch job (no array job needed), picking the right pool for its bottleneck (**CPU-bound → processes, I/O-bound → threads**):
+  - `HARVEST_HOST_WORKERS` (Step 10) — distinct hosts harvested concurrently (threads; network-I/O-bound). Per-host politeness is preserved: one host → one worker, `PER_HOST_DELAY_SECONDS` still spaces same-origin requests. `8`–`16` for the 867-URL / 286-host seed.
+  - `CLASSIFY_READ_WORKERS` (Step 20) — parallel raw-file read+classify (threads; per-file GET is the cost). The single-writer `classification.csv` stays on the main thread.
+  - `SPLIT_FILE_WORKERS` / `SPLIT_WRITE_WORKERS` (Step 30) — per-entity parse+hash (processes; CPU-bound) and the bounded per-entity PUT pool (threads; also sizes the S3 client pool).
+  - `VALIDATION_MODE` = `sample` (default) | `full`, `VALIDATION_SAMPLE_PER_LEAF` (default `600`), `VALIDATION_HYDRATE_WORKERS` (threads), `VALIDATION_HASH_WORKERS` (processes) — Step 40 scale controls (see **Validation**).
 
 ## Hardened transport (Step 10)
 
@@ -96,7 +129,24 @@ Step 10 reads an optional **`Response Format`** column and routes each row (PHAS
 5. **Paginate safely.** Each endpoint's INITIAL query is seeded with a `_count` page-size hint (`FHIR_PAGE_COUNT`, default 1000) so a server returns large pages instead of its tiny default — cutting round-trips over a full directory. The seed is applied **only** to that first query at the single pagination chokepoint (the Bundle-probe path included); a server-provided `Bundle.link[relation=next]` is followed **byte-for-byte** (never re-seeded), and an operator's own `_count` is never overridden. If a server rejects the seeded initial query with a permanent 4xx (some hosts 400 on `?_count=`), that first query is retried **once, un-seeded**, then continues on the server's own `next` cursors — automatic, no knob. Following goes through the hardened fetcher (re-validated per hop), is **same-host** by default (an off-host or private-IP `next` is refused), and is bounded by a per-resource page cap and a seen-URL cycle guard. Each page is written at `<host>/<base-path>/<ResourceType>/<nnnn>.json`, which Step 20/30 then classify + split unchanged.
 6. **Manifest + idempotency + resume.** A per-source manifest under the reserved `_harvest/<host>__<base>.json` records each page (request URL, resource type, page index, `sha256`, byte count, whether its `next` was followed) with **no wall-clock** — re-runs are byte-stable. During pagination a per-source **checkpoint sidecar** (`_harvest/_checkpoint/<host>__<base>.json`, flushed every `FHIR_CHECKPOINT_EVERY_PAGES` pages, atomic write) records how far each resource got, so an OS-killed harvest **resumes** at the next page instead of restarting (`FHIR_RESUME`, default on) — honored only while the sidecar is fresh (`DOWNLOAD_FRESHNESS_DAYS`) and its fingerprint (endpoint set + `FHIR_PAGE_COUNT`) still matches, else a clean fresh restart. The sidecar carries no PII (URLs + page indices + hashes only), lives under the excluded `_harvest/` tree, and is deleted on clean completion. A non-fresh fresh-restart re-harvest **replaces** the source's page set via a scoped delete confined to that source's subtree (never another source, never the doc-crawl mirror).
 
-**Data-quality report.** Every "labeled `FHIR JSON` but not harvestable as a public Plan-Net directory" row is recorded — with the reason code — in `<raw root>/_harvest/data_quality_report.csv` (single writer, idempotent, **URLs + reason codes only, no PII**). Reason codes include `non-443-port`, `metadata-4xx`, `metadata-non-json`, `metadata-not-capabilitystatement`, `auth-gated`, `clinical`, `not-plannet`, `no-plannet-endpoints`, the `pagination-*` guards, and `count-unsupported-fell-back` (informational, not a failure — the seeded initial query was rejected but the harvest recovered by retrying un-seeded and succeeded). The reserved `_harvest/` directory (manifests + this report) is **excluded** from the raw mirror walk, so Steps 20/30 never treat it as payer content.
+**Data-quality report (errored-URL log).** Every "labeled `FHIR JSON` but not harvestable as a public Plan-Net directory" row — and every URL that returned an error or no data — is recorded in `<raw root>/_harvest/data_quality_report.csv` (single writer, idempotent, **URLs + reason codes + provenance metadata only, no PII**). This is the log to browse when going back to a payer about a broken feed. Columns:
+
+| column | meaning |
+|---|---|
+| `url` | the exact URL that errored / was flagged |
+| `probe_url` | the endpoint/metadata URL probed (context for `url`) |
+| `reason_code` | why it was flagged (see below) |
+| `detail` | short human context (e.g. `HTTP 400`, the fell-back type) — no PII |
+| `source_host` | auto-derived host, for grouping a payer's failures |
+| `timestamp` | UTC ISO-8601 when the row was flagged (real clock in prod; replay carries the original stamp, so a resumed run stays byte-identical) |
+| `http_status` | structured HTTP status when the failure was HTTP-borne (4xx/5xx), else blank |
+| `contract_id` | the seed CSV's `Contract ID` for that source, so a specific payer/contract can be chased (blank for doc-crawl / phase-1/2 rows with no seed) |
+
+**Persistence:** the report **and** the per-host manifests are mirrored to the raw backend (`raw_backend.write(...)`), so on a cloud (Fargate) run — where the container's local disk is ephemeral and vanishes on exit — the report survives in S3 (`s3://<raw bucket>/<prefix>/_harvest/data_quality_report.csv`). A clean re-run (zero flagged rows) deletes any stale report from both disk and the backend (idempotent delete) so a reader never sees a now-false file.
+
+**Reason codes.** *Terminal / actionable* (the URL yielded no usable directory data — chase the payer): `non-443-port`, `metadata-4xx`, `metadata-non-json`, `metadata-not-capabilitystatement`, `auth-gated`, `clinical`, `not-plannet`, `no-plannet-endpoints`, the `pagination-*` guards (`pagination-error`, `pagination-off-host`, `pagination-cap`), `source-byte-budget`, and `harvest-error`. *Informational* (the harvest recovered, kept for visibility): `count-unsupported-fell-back` (the seeded `?_count=` initial query was rejected but the harvest retried un-seeded and succeeded).
+
+The reserved `_harvest/` directory (manifests + this report) is **excluded** from the raw mirror walk, so Steps 20/30 never treat it as payer content.
 
 ## Storage backends
 
@@ -125,7 +175,43 @@ Validation is **advisory** everywhere — report-only, and nothing in the pipeli
 
 **Step 40 (full suite).** `step_40_validate.py` loads the Step-30 split layer into a local DuckDB (`read_json_auto` views: `v_mrjson`, `v_fhir` + `v_fhir_<ResourceType>`, `v_provenance`, plus a Python-computed `t_integrity` for canonical-hash checks), then runs the `inlaw_tests/` suite (MRJSON shape, FHIR Plan-Net shape + per-payer 7-type coverage, and cross-cutting provenance integrity — non-null core fields, `uuid5` uniqueness, `sha256` matches the recomputed canonical hash). It renders **GX Data Docs** HTML and logs the path. It exits `1` when a check fails, but that is a **status signal only** — no downstream step consumes it.
 
+**Step 40 scale modes (`VALIDATION_MODE`).** At the comprehensive 867-URL seed the split layer is ~13.5 M objects; a serial "hydrate every object, then re-hash every file" run cannot finish inside the Batch attempt ceiling (the last full run had to be abandoned). Step 40 therefore runs in one of two modes:
+
+- **`sample` (default)** — validate a **stratified head-sample** of ≤`VALIDATION_SAMPLE_PER_LEAF` (default `600`) objects per `(host × format × resourceType)` leaf. `uuid5` filenames are hash-uniform, so a per-leaf head is an effectively random, **reproducible** sample; because every FHIR type is its own leaf, per-payer 7-type coverage still holds. The sampled paths are written to `<scratch>/_validation/validation_sample_sample.txt`. This is safe as the default because canonical-hash integrity is already enforced **at write time** (Step 30) and Step 40 is advisory — nothing is gated on it. `go.py 40` is then fast and timeout-free.
+- **`full`** — validate **every** object, parallelizing both serial killers: hydration across `VALIDATION_HYDRATE_WORKERS` threads (I/O-bound S3 GETs; also sizes the S3 client connection pool) and the canonical-hash recompute across `VALIDATION_HASH_WORKERS` processes (CPU-bound). A **local** split tree is validated in place (no copy); an S3 split layer is hydrated into `SPLIT_LOCAL_SCRATCH`.
+
+Both modes run the identical inlaw suite; only the object set and the hydrate/hash concurrency differ.
+
 **Tooling pin (inlaw + legacy GX 0.18).** Step 40 uses the [`inlaw`](https://pypi.org/project/inlaw/) wrapper (`InLaw` subclasses: a `title` + a static `run(engine, config)` returning `True` or an error string). inlaw `0.1.0` calls the Great Expectations **0.18** fluent API (`context.sources.pandas_default`), which GX 1.x renamed — so `great_expectations` is **pinned to `0.18.22`** (and `numpy<2`) and must not be bumped to 1.x without replacing inlaw. inlaw `0.1.0` also has a packaging wart (its modules import as `src.inlaw` / `src.dbtable`, not `inlaw`) and a buggy directory-discovery path; both are isolated — imports go through `inlaw_compat.py`, and Step 40 discovers tests via an explicit file glob rather than inlaw's directory scan.
+
+## Dashboard (browse raw ↔ split + errored URLs)
+
+The `dashboard/` package lets you browse each payer's raw objects and the split entities they produced, and search the errored-URL log to chase payers about broken feeds. It reads the pipeline's own CSVs through **DuckDB** (streaming — the multi-GB `data_lineage.csv` is never loaded into RAM), joining `data_lineage.bundle_source_file == classification.raw_path`. Two entry points share one data layer (`dashboard/data.py`):
+
+**Live interactive app** — live queries over the full corpus (stdlib `http.server`, loopback-only, read-only):
+
+```bash
+# local corpus (default): reads SPLIT_OUTPUT_DIRECTORY + the raw OUTPUT_DIRECTORY
+.venv/bin/python -m dashboard.app            # -> http://127.0.0.1:8765
+DASHBOARD_PORT=9000 .venv/bin/python -m dashboard.app
+
+# live over the S3 corpus (uses the ambient AWS credential chain via DuckDB httpfs)
+SPLIT_BACKEND=s3 SPLIT_S3_BUCKET=npd-payer-slurp-split-dev SPLIT_S3_PREFIX=split \
+RAW_BACKEND=s3   RAW_S3_BUCKET=npd-payer-slurp-raw-dev     RAW_S3_PREFIX=raw \
+  .venv/bin/python -m dashboard.app
+```
+
+Pick a host → its raw objects → drill to the split entities each produced; a separate **Errored URLs** panel filters by `reason_code`, `http_status`, `source_host`, and `contract_id`.
+
+**Static snapshot** — a self-contained HTML report + a headless-Chrome PDF, for sharing / the record (summary stats, the **full** errored-URL table, and a bounded raw→split evidence sample):
+
+```bash
+.venv/bin/python -m dashboard.snapshot                    # -> dashboard_snapshot.html (+ .pdf)
+.venv/bin/python -m dashboard.snapshot --out report --no-pdf
+.venv/bin/python -m dashboard.snapshot --split-root ./payer_split_data --raw-root ./payer_raw_data_cache
+```
+
+The HTML inlines all CSS (no external fetches) so it renders offline; the PDF is produced by whatever headless Chrome/Chromium is on `PATH` (skipped with a note if none is found — the HTML is always complete).
 
 ## Testing
 

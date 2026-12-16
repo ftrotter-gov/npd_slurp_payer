@@ -38,6 +38,7 @@ import socket
 import ssl
 import time
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlsplit, urljoin
 
 # A3: the ONLY scheme/port this fetcher will ever touch.
@@ -74,7 +75,17 @@ USER_AGENT = ("CMS-NPD-payer-slurp/1.0 "
 
 
 class FetchError(Exception):
-    """Base class for every fetch failure the crawler catches per-URL."""
+    """Base class for every fetch failure the crawler catches per-URL.
+
+    Carries an optional structured ``status`` -- the HTTP status code when the
+    failure originated from an HTTP response (4xx/5xx). ``None`` when the failure
+    has no status (timeout, DNS, TLS, SSRF refusal, oversize). Additive and
+    behaviour-preserving: raise sites populate it, catchers read it via
+    ``getattr(e, "status", None)`` for the data-quality report."""
+
+    def __init__(self, *args, status: Optional[int] = None):
+        super().__init__(*args)
+        self.status = status
 
 
 class UnsafeTargetError(FetchError):
@@ -386,15 +397,16 @@ class HardenedPayerFetcher:
                     location = resp.getheader("Location")
                     if not location:
                         raise UnreachableError(
-                            f"{host}: {resp.status} redirect with no Location header")
+                            f"{host}: {resp.status} redirect with no Location header",
+                            status=resp.status)
                     # Resolve relative redirects against the current URL.
                     current_url = urljoin(current_url, location)
                     continue
 
                 if resp.status >= 500:
-                    raise TransientError(f"{host}: HTTP {resp.status}")
+                    raise TransientError(f"{host}: HTTP {resp.status}", status=resp.status)
                 if resp.status != 200:
-                    raise UnreachableError(f"{host}: HTTP {resp.status}")
+                    raise UnreachableError(f"{host}: HTTP {resp.status}", status=resp.status)
 
                 # GAP c: stream the body to `dest_path`.part, enforcing the byte
                 # ceiling mid-stream, hashing as we go, then atomic os.replace.

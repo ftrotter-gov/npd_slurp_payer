@@ -145,6 +145,47 @@ def test_4xx_not_retried(tmp_path, monkeypatch):
     assert len(factory.connections) == 1  # permanent -> no retry
 
 
+# --- errored-URL log: HTTP failures carry a structured .status ---------------
+def test_4xx_error_carries_structured_status(tmp_path, monkeypatch):
+    """A 4xx raises UnreachableError with .status set to the HTTP code, so the
+    data-quality report can record http_status without string-parsing str(e)."""
+    monkeypatch.setattr(hf.time, "sleep", lambda s: None)
+    factory = FakeConnectionFactory([FakeResponse(status=403)])
+    f = HardenedPayerFetcher(resolver=make_resolver(), connection_factory=factory,
+                             max_retries=3)
+    with pytest.raises(UnreachableError) as ei:
+        f.fetch_to_file(url="https://example.org/forbidden", dest_path=tmp_path / "x")
+    assert ei.value.status == 403
+
+
+def test_5xx_exhausted_error_carries_structured_status(tmp_path, monkeypatch):
+    """A retry-exhausted 5xx raises TransientError with .status == the HTTP code."""
+    from hardened_fetch_payer import TransientError
+    monkeypatch.setattr(hf.time, "sleep", lambda s: None)
+    factory = FakeConnectionFactory([FakeResponse(status=502) for _ in range(5)])
+    f = HardenedPayerFetcher(resolver=make_resolver(), connection_factory=factory,
+                             max_retries=2)
+    with pytest.raises(TransientError) as ei:
+        f.fetch_to_file(url="https://example.org/bad-gateway", dest_path=tmp_path / "x")
+    assert ei.value.status == 502
+
+
+def test_non_http_failure_has_no_status(tmp_path):
+    """A redirect-with-no-Location failure is not HTTP-status-bearing beyond the 3xx
+    itself; SSRF/timeout/DNS failures carry .status is None (nothing to chase a
+    payer about at the HTTP layer)."""
+    factory = FakeConnectionFactory([
+        FakeResponse(status=302, headers={"Location": "https://internal.example/x"}),
+        FakeResponse(status=200, body=b"nope"),
+    ])
+    f = HardenedPayerFetcher(
+        resolver=make_resolver({"internal.example": "127.0.0.1"}),
+        connection_factory=factory)
+    with pytest.raises(UnsafeTargetError) as ei:
+        f.fetch_to_file(url="https://example.org/start.json", dest_path=tmp_path / "x")
+    assert ei.value.status is None
+
+
 # --- A5: TLS context is never weakened ---------------------------------------
 def test_tls_context_is_verifying():
     import ssl

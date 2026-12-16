@@ -53,20 +53,23 @@ def _resp(body=b"{}", status=200, headers=None):
 
 
 def _harvester(tmp_path, responses, *, resolver_map=None, config=None,
-               freshness_days=0, out=None, fetch_max_retries=None):
+               freshness_days=0, out=None, fetch_max_retries=None, raw_backend=None):
     """Build a FhirHarvester over the fake transport; returns
     (harvester, dq_report, output_dir, connection_factory). `fetch_max_retries=1`
-    makes a 5xx raise TransientError immediately (no backoff sleep)."""
+    makes a 5xx raise TransientError immediately (no backoff sleep). Pass
+    `raw_backend` to exercise the S3-mirror / Fargate-retry-resume path."""
     factory = FakeConnectionFactory(responses)
     fetcher_kw = {} if fetch_max_retries is None else {"max_retries": fetch_max_retries}
     fetcher = HardenedPayerFetcher(
         resolver=make_resolver(resolver_map or {}), connection_factory=factory,
         **fetcher_kw)
-    dq = DataQualityReport()
+    # Fixed clock: DQ timestamps must be deterministic so idempotency and
+    # cross-run byte-identity assertions hold (no wall-clock in tests).
+    dq = DataQualityReport(now=lambda: "2026-01-01T00:00:00+00:00")
     output_dir = str(out or (tmp_path / "raw"))
     h = FhirHarvester(
         output_dir=output_dir, fetcher=fetcher, config=config or FhirConfig(),
-        dq_report=dq, freshness_days=freshness_days)
+        dq_report=dq, freshness_days=freshness_days, raw_backend=raw_backend)
     return h, dq, output_dir, factory
 
 
@@ -90,9 +93,9 @@ def test_parse_rows_carries_format(tmp_path):
         "H3,https://a.org/x https://a.org/y,FHIR JSON\n")
     rows = URLParser.parse_rows(csv_path=str(csv_path))
     assert rows == [
-        (["https://fhir.humana.com/api"], "FHIR JSON"),
-        (["https://mr.example.org/mr.json"], "Machine-readable JSON"),
-        (["https://a.org/x", "https://a.org/y"], "FHIR JSON"),
+        (["https://fhir.humana.com/api"], "FHIR JSON", "H1"),
+        (["https://mr.example.org/mr.json"], "Machine-readable JSON", "H2"),
+        (["https://a.org/x", "https://a.org/y"], "FHIR JSON", "H3"),
     ]
 
 
@@ -108,7 +111,7 @@ def test_run_dispatches_fhir_row_to_harvester_mrjson_to_doccrawl(tmp_path, monke
     """WI-1 AC: a FHIR row goes to the FHIR harvester, an MRJSON row to doc-crawl."""
     calls = {"fhir": []}
 
-    def _fake_harvest(self, *, urls):
+    def _fake_harvest(self, *, urls, contract_id=""):
         calls["fhir"].append(urls)
         return []
 
@@ -614,8 +617,12 @@ def test_data_quality_report_written_and_idempotent(tmp_path):
     rows = list(csv.DictReader(p1.open()))
     assert rows[0]["url"] == "https://fhir.humana.com/api"
     assert rows[0]["reason_code"] == "clinical"
-    # No PII columns -- URLs + reason codes only.
-    assert set(rows[0]) == {"url", "probe_url", "reason_code", "detail"}
+    # No PII columns -- URLs + reason codes + provenance metadata only.
+    assert set(rows[0]) == {"url", "probe_url", "reason_code", "detail",
+                            "source_host", "timestamp", "http_status", "contract_id"}
+    # source_host is auto-derived from the URL; timestamp is present (ISO-8601).
+    assert rows[0]["source_host"] == "fhir.humana.com"
+    assert rows[0]["timestamp"]  # non-empty stamp
 
 
 def test_clean_run_writes_no_report(tmp_path):
@@ -825,10 +832,10 @@ def test_f3_one_crashing_source_skipped_others_harvest(tmp_path, monkeypatch):
 
     real = FhirHarvester.harvest_row
 
-    def _maybe_crash(self, *, urls):
+    def _maybe_crash(self, *, urls, contract_id=""):
         if urls and "bad.example.org" in urls[0]:
             raise RuntimeError("boom in source")   # simulate an unexpected crash
-        return real(self, urls=urls)
+        return real(self, urls=urls, contract_id=contract_id)
 
     monkeypatch.setattr(FhirHarvester, "harvest_row", _maybe_crash)
 
@@ -1564,6 +1571,11 @@ def test_initial_count_400_falls_back_unseeded_and_continues(tmp_path):
     assert len(fb) == 1
     assert fb[0]["url"] == ep + "?_count=1000"           # DQ url = the seeded url
     assert fb[0]["probe_url"] == ep                       # probe_url = the endpoint
+    # Enriched schema: the structured HTTP status flows from the fetcher exception,
+    # the host is auto-derived, and no seed row -> empty contract id.
+    assert fb[0]["http_status"] == 400
+    assert fb[0]["source_host"] == "fhir.example.org"
+    assert fb[0]["contract_id"] == ""
     assert not any(r["reason_code"] == "pagination-error" for r in dq.rows)
 
 
@@ -1674,3 +1686,286 @@ def test_count_fallback_resume_idempotent(tmp_path, monkeypatch):
     assert fb["url"] == ep + "?_count=1000" and fb["probe_url"] == ep
     prac = Path(out) / "fhir.example.org" / "api" / "Practitioner"
     assert {p.name for p in prac.glob("*.json")} == {"0001.json", "0002.json"}
+
+
+# =========================================================================== #
+# Fargate-retry resume: with RAW_BACKEND=s3 the checkpoint sidecar is MIRRORED to
+# the raw bucket, so an attempt-2 container on FRESH ephemeral disk (a distinct
+# output_dir, empty local tree, SAME bucket) rehydrates the in-flight checkpoint
+# and resumes pagination at page K+1 instead of restarting page 1. All offline
+# (fake FHIR transport) + moto for S3; ZERO live egress.
+# =========================================================================== #
+import boto3                                        # noqa: E402
+from moto import mock_aws                           # noqa: E402
+from storage import S3Backend                       # noqa: E402
+
+_CKPT_REL = "_harvest/_checkpoint/fhir.example.org__api.json"
+
+
+def _s3(client, bucket="payer-raw", prefix="raw"):
+    return S3Backend(bucket=bucket, prefix=prefix, client=client)
+
+
+def _s3_keys(client, bucket="payer-raw"):
+    resp = client.list_objects_v2(Bucket=bucket)
+    return {o["Key"] for o in resp.get("Contents", [])}
+
+
+@mock_aws
+def test_checkpoint_mirrored_to_s3_on_save_and_removed_on_completion(tmp_path):
+    """A completed harvest with an S3 raw backend mirrors the checkpoint to the
+    bucket during pagination, then DELETES the S3 sidecar on clean completion (so a
+    later retry does not rehydrate a done source), while the pages stay in S3."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt1")
+    ep = "https://fhir.example.org/api/Practitioner"
+    r = [_resp(_plannet_cs(["Practitioner"])),
+         _resp(searchset_page_bytes(next_url=ep + "?p=2", npi=VALID_NPI)),
+         _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h, _, _, _ = _harvester(tmp_path, r, out=out, raw_backend=backend,
+                            config=FhirConfig(checkpoint_every_pages=1), freshness_days=1)
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+
+    keys = _s3_keys(client)
+    # Pages mirrored to S3, checkpoint sidecar cleaned on completion.
+    assert "raw/fhir.example.org/api/Practitioner/0001.json" in keys
+    assert "raw/fhir.example.org/api/Practitioner/0002.json" in keys
+    assert f"raw/{_CKPT_REL}" not in keys
+    assert backend.exists(rel_path=_CKPT_REL) is False
+
+
+@mock_aws
+def test_fargate_retry_resumes_from_s3_checkpoint_on_fresh_disk(tmp_path, monkeypatch):
+    """THE fix: attempt-1 is killed mid-pagination (checkpoint mirrored to S3, pages
+    1-2 mirrored to S3). Attempt-2 runs on a FRESH local dir (empty -- a new Fargate
+    container) against the SAME bucket: it rehydrates the S3 checkpoint and fetches
+    ONLY page 3 from the recorded cursor (no re-seed, no page-1 restart). The S3
+    mirror ends with the COMPLETE page set 1-3 across the two attempts."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    ep = "https://fhir.example.org/api/Practitioner"
+    cfg = FhirConfig(checkpoint_every_pages=1)
+
+    # Attempt 1 on disk A: kill after page 2's periodic save (#1 fresh, #2 p1, #3 p2).
+    out_a = str(tmp_path / "attempt1")
+    killed = _kill_after_n_saves(monkeypatch, 3)
+    h1, _, _, _ = _harvester(tmp_path, _resume_run1_responses(ep), out=out_a,
+                             raw_backend=backend, config=cfg, freshness_days=1)
+    with pytest.raises(killed):
+        h1.harvest_row(urls=["https://fhir.example.org/api"])
+    monkeypatch.undo()
+
+    # The S3 mirror holds the in-flight checkpoint + pages 1-2, though disk A is
+    # about to be discarded (Fargate ephemeral disk dies with the attempt).
+    assert backend.exists(rel_path=_CKPT_REL) is True
+    keys_after_1 = _s3_keys(client)
+    assert "raw/fhir.example.org/api/Practitioner/0001.json" in keys_after_1
+    assert "raw/fhir.example.org/api/Practitioner/0002.json" in keys_after_1
+
+    # Attempt 2 on a FRESH, EMPTY disk B (new container) against the SAME bucket.
+    out_b = str(tmp_path / "attempt2")
+    assert not (Path(out_b) / "_harvest").exists()       # nothing local to resume from
+    r2 = [_resp(_plannet_cs(["Practitioner"])),
+          _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h2, _, _, f2 = _harvester(tmp_path, r2, out=out_b, raw_backend=backend,
+                              config=cfg, freshness_days=1)
+    deferred = h2.harvest_row(urls=["https://fhir.example.org/api"])
+    assert deferred == []
+
+    # Resumed on the cursor from the REHYDRATED checkpoint: probe + page 3 only.
+    assert f2.connections[1].path == "/api/Practitioner?p=3"
+    assert len(f2.connections) == 2                       # NOT a page-1 restart
+    assert all("_count" not in c.path for c in f2.connections)
+
+    # S3 is the aggregate deliverable: the full page set survives across attempts,
+    # and the checkpoint is cleaned on completion.
+    keys_final = _s3_keys(client)
+    assert "raw/fhir.example.org/api/Practitioner/0001.json" in keys_final
+    assert "raw/fhir.example.org/api/Practitioner/0002.json" in keys_final
+    assert "raw/fhir.example.org/api/Practitioner/0003.json" in keys_final
+    assert backend.exists(rel_path=_CKPT_REL) is False
+
+
+@mock_aws
+def test_stale_s3_checkpoint_is_not_hydrated(tmp_path, monkeypatch):
+    """A stale S3 checkpoint (older than the freshness window, judged by the backend
+    mtime) is NOT rehydrated -> the source restarts fresh, matching local semantics.
+    No local sidecar is created by the hydrate step."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt2")
+    h, _, _, _ = _harvester(tmp_path, [], out=out, raw_backend=backend, freshness_days=1)
+
+    # Seed an S3-only checkpoint, then make it look old to the freshness check.
+    backend.write(rel_path=_CKPT_REL, data=json.dumps(
+        {"base_url": "https://fhir.example.org/api", "fingerprint": "x",
+         "endpoints": {}, "progress": {}}).encode())
+    from datetime import datetime, timezone, timedelta
+    old = datetime.now(timezone.utc) - timedelta(days=99)
+    monkeypatch.setattr(type(backend), "mtime", lambda self, *, rel_path: old)
+
+    h._hydrate_checkpoint(base_url="https://fhir.example.org/api")
+    assert not (Path(out) / _CKPT_REL).exists()          # stale -> not pulled local
+
+
+@mock_aws
+def test_local_checkpoint_wins_over_s3_no_clobber(tmp_path):
+    """When a local sidecar already exists, hydrate is a no-op (local wins) -- it does
+    not overwrite in-flight local state with the S3 copy."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt1")
+    h, _, _, _ = _harvester(tmp_path, [], out=out, raw_backend=backend, freshness_days=1)
+
+    local_ckpt = Path(out) / _CKPT_REL
+    local_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    local_ckpt.write_bytes(b'{"local":"newer"}')
+    backend.write(rel_path=_CKPT_REL, data=b'{"s3":"older"}')
+
+    h._hydrate_checkpoint(base_url="https://fhir.example.org/api")
+    assert local_ckpt.read_bytes() == b'{"local":"newer"}'   # untouched
+
+
+# =========================================================================== #
+# A1: the errored-URL data-quality report + per-host manifests must SURVIVE a
+# cloud (Fargate) run -- i.e. be mirrored to the raw S3 backend, not left only on
+# the container's ephemeral disk. This is the core discard-bug fix.
+# =========================================================================== #
+@mock_aws
+def test_dq_report_mirrored_to_s3_and_matches_local(tmp_path):
+    """A harvest with ≥1 flagged row writes the report to BOTH local disk and the
+    raw S3 backend, byte-identical, and mirrors the per-host manifest too."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt1")
+    ep = "https://fhir.example.org/api/Practitioner"
+    r = [_resp(_plannet_cs(["Practitioner"])),
+         _resp(searchset_page_bytes(entry_type="Practitioner", npi=VALID_NPI))]
+    h, dq, _, _ = _harvester(tmp_path, r, out=out, raw_backend=backend,
+                             freshness_days=1)
+    # A non-443 base flags a row without any fetch, guaranteeing a non-empty report.
+    dq.add(url="https://data.example.org:8004/x/", probe_url="",
+           reason_code="non-443-port", detail="port 8004")
+    h.harvest_row(urls=["https://fhir.example.org/api"])
+    local_report = dq.write(output_dir=out, raw_backend=backend)
+
+    keys = _s3_keys(client)
+    assert "raw/_harvest/data_quality_report.csv" in keys
+    # S3 copy is byte-identical to the local copy.
+    s3_bytes = client.get_object(
+        Bucket="payer-raw", Key="raw/_harvest/data_quality_report.csv")["Body"].read()
+    assert s3_bytes == local_report.read_bytes()
+    # The per-host manifest is mirrored too.
+    assert "raw/_harvest/fhir.example.org__api.json" in keys
+
+
+@mock_aws
+def test_clean_run_deletes_stale_dq_report_from_s3(tmp_path):
+    """A clean re-run (zero flagged rows) must UNLINK a stale S3 report so a later
+    reader never sees a now-false errored-URL file (delete is idempotent)."""
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt1")
+    # Pre-seed a stale S3 report.
+    backend.write(rel_path=DataQualityReport.REL_PATH,
+                  data=b"url,probe_url,reason_code,detail,source_host,timestamp,"
+                       b"http_status,contract_id\nhttps://old/,,clinical,old,old,,,\n")
+    assert "raw/_harvest/data_quality_report.csv" in _s3_keys(client)
+
+    dq = DataQualityReport(now=lambda: "2026-01-01T00:00:00+00:00")   # zero rows
+    assert dq.write(output_dir=out, raw_backend=backend) is None
+    assert "raw/_harvest/data_quality_report.csv" not in _s3_keys(client)
+
+
+# =========================================================================== #
+# Sharded array run: each child writes its OWN per-index DQ key so the 16
+# children don't clobber the single canonical report (merged back post-run).
+# =========================================================================== #
+def test_dq_rel_path_unsharded_is_canonical(monkeypatch):
+    monkeypatch.delenv("SHARD_PREFIX", raising=False)
+    monkeypatch.delenv("AWS_BATCH_JOB_ARRAY_INDEX", raising=False)
+    assert DataQualityReport.resolve_rel_path() == DataQualityReport.REL_PATH
+    assert DataQualityReport()._rel_path == "_harvest/data_quality_report.csv"
+
+
+def test_dq_rel_path_sharded_is_per_index(monkeypatch):
+    monkeypatch.setenv("SHARD_PREFIX", "payer_shard_")
+    monkeypatch.setenv("AWS_BATCH_JOB_ARRAY_INDEX", "3")
+    assert (DataQualityReport.resolve_rel_path()
+            == "_harvest/_dq_shards/data_quality_report.3.csv")
+    # A missing/blank prefix (non-array run that happens to inherit an index) or a
+    # non-integer index falls back to the canonical key -- never a malformed path.
+    monkeypatch.delenv("SHARD_PREFIX", raising=False)
+    assert DataQualityReport.resolve_rel_path() == DataQualityReport.REL_PATH
+    monkeypatch.setenv("SHARD_PREFIX", "payer_shard_")
+    monkeypatch.setenv("AWS_BATCH_JOB_ARRAY_INDEX", "notint")
+    assert DataQualityReport.resolve_rel_path() == DataQualityReport.REL_PATH
+
+
+@mock_aws
+def test_sharded_dq_report_written_to_per_index_key(tmp_path, monkeypatch):
+    """Under array mode the report lands at the per-index shard key (not the
+    canonical one), so sibling shards writing concurrently cannot collide."""
+    monkeypatch.setenv("SHARD_PREFIX", "payer_shard_")
+    monkeypatch.setenv("AWS_BATCH_JOB_ARRAY_INDEX", "7")
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-raw")
+    backend = _s3(client)
+    out = str(tmp_path / "attempt1")
+    dq = DataQualityReport(now=lambda: "2026-01-01T00:00:00+00:00")
+    dq.add(url="https://data.example.org:8004/x/", probe_url="",
+           reason_code="non-443-port", detail="port 8004")
+    dq.write(output_dir=out, raw_backend=backend)
+    keys = _s3_keys(client)
+    assert "raw/_harvest/_dq_shards/data_quality_report.7.csv" in keys
+    assert "raw/_harvest/data_quality_report.csv" not in keys
+
+
+# =========================================================================== #
+# A2: the seed's Contract ID threads onto every flagged row for that source, so
+# the user can go back to the specific payer/contract about the errored URL.
+# =========================================================================== #
+def test_contract_id_threads_onto_flagged_rows(tmp_path):
+    """A non-443 base is flagged; the contract id passed to harvest_row lands on
+    that row's contract_id column."""
+    h, dq, out, factory = _harvester(tmp_path, [])   # never fetched
+    h.harvest_row(urls=["https://data.healthlx.com:8004/LEONHEALTH/"],
+                  contract_id="H1234")
+    assert dq.rows[0]["reason_code"] == "non-443-port"
+    assert dq.rows[0]["contract_id"] == "H1234"
+
+
+def test_contract_id_flows_end_to_end_through_run(tmp_path):
+    """DownloadOrchestrator.run reads the seed CSV's Contract ID column and threads
+    it to the harvester, so a flagged row from that seed carries its contract id."""
+    csv_path = tmp_path / "urls.csv"
+    csv_path.write_text(
+        "Contract ID,URL,Response Format\n"
+        "H9999,https://data.healthlx.com:8004/LEONHEALTH/,FHIR JSON\n")
+    out = str(tmp_path / "raw")
+    factory = FakeConnectionFactory([])
+    fetcher = HardenedPayerFetcher(resolver=make_resolver(), connection_factory=factory)
+    DownloadOrchestrator.run(
+        csv_path=str(csv_path), output_dir=out, freshness_days=1, fetcher=fetcher)
+    report = Path(out) / "_harvest" / "data_quality_report.csv"
+    rows = list(csv.DictReader(report.open()))
+    flagged = [r for r in rows if r["reason_code"] == "non-443-port"]
+    assert flagged and flagged[0]["contract_id"] == "H9999"
+
+
+def test_dq_report_timestamp_is_iso8601(tmp_path):
+    """Each flagged row carries an ISO-8601 UTC timestamp (real clock in prod)."""
+    from datetime import datetime
+    dq = DataQualityReport()
+    dq.add(url="https://fhir.example.org/api", probe_url="", reason_code="clinical")
+    ts = dq.rows[0]["timestamp"]
+    # Parses as ISO-8601 and is tz-aware (UTC).
+    parsed = datetime.fromisoformat(ts)
+    assert parsed.tzinfo is not None

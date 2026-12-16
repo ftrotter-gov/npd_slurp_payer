@@ -9,9 +9,12 @@ explicitly.
 import json
 import shutil
 
+import boto3
 import pytest
+from moto import mock_aws
 
 import step_40_validate as s40
+from storage import S3Backend
 from conftest import (
     build_split_tree, complete_plannet_bundle_bytes, rich_mrjson_bytes,
     _spec_entry, spec_mrjson_bad_maplanid_bytes, spec_mrjson_bad_state_bytes,
@@ -29,6 +32,29 @@ def _run(tmp_path, split_root):
         inlaw_dir="inlaw_tests",
     )
     return rc, work
+
+
+# --------------------------------------------------------------------------- #
+# SPLIT_BACKEND=s3 -- hydrate the split layer from S3 to local scratch so the
+# local DuckDB/GX validators can read it (AWS-native run).
+# --------------------------------------------------------------------------- #
+@mock_aws
+def test_hydrate_split_from_s3(tmp_path):
+    client = boto3.client("s3", region_name="us-east-1")
+    client.create_bucket(Bucket="payer-split-test")
+    b = S3Backend(bucket="payer-split-test", prefix="split", client=client)
+    b.write(rel_path="host/fhir-plannet/Practitioner/u1.json", data=b'{"a":1}')
+    b.write(rel_path="host/machine-readable-json/entry/u2.json", data=b'{"b":2}')
+    b.write(rel_path="_validation/payer_slurp.duckdb", data=b"DUCKDB")  # must skip
+    b.write(rel_path="classification.csv", data=b"raw_path\n")           # root file kept
+
+    dest = tmp_path / "hydrated"
+    n = s40._hydrate_split_from_s3(backend=b, dest_root=str(dest))
+
+    assert n == 3  # two entities + classification.csv; _validation skipped
+    assert (dest / "host/fhir-plannet/Practitioner/u1.json").read_bytes() == b'{"a":1}'
+    assert (dest / "host/machine-readable-json/entry/u2.json").read_bytes() == b'{"b":2}'
+    assert not (dest / "_validation").exists()
 
 
 # --------------------------------------------------------------------------- #

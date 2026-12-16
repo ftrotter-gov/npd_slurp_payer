@@ -46,6 +46,45 @@ def test_url_to_filepath_normal_url_is_confined(tmp_path):
     assert FileSystemManager._is_within(root=tmp_path, dest=p)
 
 
+# --------------------------------------------------------------------------- #
+# NAME_MAX -- a doc-crawl link whose path segment exceeds the filesystem's
+# per-component limit is un-storable (OSError ENAMETOOLONG at write time). It
+# must be REFUSED at composition time (regression: a real full-seed harvest
+# aborted when alohacare.org served a full paragraph of prose as a path segment).
+# --------------------------------------------------------------------------- #
+def test_url_to_filepath_rejects_overlong_segment(tmp_path):
+    # A ~300-char single segment > 255-byte NAME_MAX (real crash was ~1500 chars).
+    prose = "For refills of your mail order prescriptions " * 8  # >255 bytes, no '/'
+    hostile = f"https://www.alohacare.org/userfiles/{prose}"
+    with pytest.raises(UnsafePathError):
+        FileSystemManager.url_to_filepath(url=hostile, output_dir=str(tmp_path))
+    # Boundary: exactly 255 bytes is allowed; 256 is refused.
+    ok = "https://good.org/" + ("a" * 255)
+    assert FileSystemManager.url_to_filepath(url=ok, output_dir=str(tmp_path))
+    with pytest.raises(UnsafePathError):
+        FileSystemManager.url_to_filepath(
+            url="https://good.org/" + ("a" * 256), output_dir=str(tmp_path))
+
+
+def test_phase1_skips_overlong_segment_and_continues(tmp_path):
+    """NAME_MAX fail-closed: an un-storable over-long URL is skipped, the crawl
+    CONTINUES, and the good URL after it is still fetched -- one bad doc-crawl
+    link never aborts the whole multi-host harvest."""
+    fetcher = _FakeFetcher()
+    out = tmp_path / "mirror"
+    prose = "For refills of your mail order prescriptions " * 8
+    urls = [
+        f"https://www.alohacare.org/userfiles/{prose}",  # un-storable -> skipped
+        "https://good.org/a.json",                       # must still be fetched
+    ]
+    index_files = DownloadOrchestrator._download_phase_1(
+        urls=urls, output_dir=str(out), freshness_days=0, fetcher=fetcher)
+
+    assert fetcher.calls == ["https://good.org/a.json"]
+    assert len(index_files) == 1
+    assert index_files[0] == out / "good.org" / "a.json"
+
+
 class _FakeFetcher:
     """Records fetch calls; writes nothing (path safety is what's under test)."""
 

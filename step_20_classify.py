@@ -24,12 +24,17 @@ import json
 import logging
 import os
 import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from mirror_paths import reconstruct_url_from_path, iter_mirror_files
-from storage import make_backend
+from mirror_paths import (
+    reconstruct_url_from_rel, iter_mirror_rel_paths,
+    shard_config_from_env, sharded_report_rel_path,
+)
+from storage import make_backend, make_raw_backend
 from sampler import ValidationSampler
 
 # The 7 Da Vinci PDex Plan-Net resource types. A file whose resourceType is one of
@@ -250,6 +255,16 @@ class ClassifyOrchestrator:
                    "resource_type", "num_entries", "num_bytes"]
 
     @staticmethod
+    def _read_workers() -> int:
+        """Thread count for parallel raw-file read+classify, from
+        CLASSIFY_READ_WORKERS (default 1 = the serial loop, unchanged)."""
+        try:
+            n = int(os.getenv("CLASSIFY_READ_WORKERS", "1"))
+        except ValueError:
+            return 1
+        return n if n >= 1 else 1
+
+    @staticmethod
     def run(*, raw_root: str, split_backend, report_rel_path: str,
             sample_every_n: int) -> dict:
         logging.info("=" * 70)
@@ -267,17 +282,33 @@ class ClassifyOrchestrator:
                   "machine-readable-json": 0, "index": 0, "other": 0}
         sampler = ValidationSampler(sample_every_n=sample_every_n, step="step_20")
 
+        # Read the raw mirror through a backend so an S3 raw layer (RAW_BACKEND=s3)
+        # is consumed exactly like a local one; raw_root is the local root / no-op
+        # under s3. Steps never branch on backend kind (config alone).
+        raw_backend = make_raw_backend(root=raw_root)
+
+        # Optional host-sharding for a parallel array job: each shard classifies a
+        # disjoint set of hosts and writes a per-shard report under _shards/ (a
+        # later merge concatenates them into the canonical classification.csv).
+        shard_count, shard_index = shard_config_from_env()
+        if shard_count is not None:
+            report_rel_path = sharded_report_rel_path(
+                report_rel_path=report_rel_path, shard_index=shard_index)
+            logging.info(f"Shard {shard_index}/{shard_count} -> report {report_rel_path}")
+
         buf = io.StringIO()
         writer = csv.DictWriter(buf, fieldnames=ClassifyOrchestrator.CSV_COLUMNS)
         writer.writeheader()
 
-        for filepath in iter_mirror_files(raw_root=raw_root):
-            data = filepath.read_bytes()
-            info = _analyze(data=data)
+        # The per-file S3 GET is the cost here (classify() itself is cheap), so the
+        # read+_analyze is I/O-bound -> a thread pool overlaps GETs. The CSV writer,
+        # counts and sampler stay on THIS thread (single-writer manifest, no locks);
+        # workers only produce (rel, data, info). CLASSIFY_READ_WORKERS default 1 =
+        # the original serial loop (byte-identical output, unchanged sampler cadence).
+        def _emit(rel: str, data, info: dict) -> None:
             classification = info["classification"]
             counts[classification] = counts.get(classification, 0) + 1
-            rel = str(Path(filepath).relative_to(raw_root))
-            source_url = reconstruct_url_from_path(filepath=filepath, raw_root=raw_root)
+            source_url = reconstruct_url_from_rel(rel_path=rel)
             writer.writerow({
                 "raw_path": rel,
                 "source_url": source_url,
@@ -286,8 +317,43 @@ class ClassifyOrchestrator:
                 "num_entries": info["num_entries"],
                 "num_bytes": len(data),
             })
-            sampler.observe(data=data, classification=classification,
-                            source=rel)
+            sampler.observe(data=data, classification=classification, source=rel)
+
+        def _read_and_analyze(rel: str):
+            data = raw_backend.read(rel_path=rel)
+            if data is None:
+                return rel, None, None  # raced deletion; nothing to classify
+            return rel, data, _analyze(data=data)
+
+        rels = iter_mirror_rel_paths(backend=raw_backend,
+                                     shard_count=shard_count,
+                                     shard_index=shard_index)
+        read_workers = ClassifyOrchestrator._read_workers()
+        if read_workers <= 1:
+            for rel in rels:
+                _rel, data, info = _read_and_analyze(rel)
+                if data is None:
+                    continue
+                _emit(_rel, data, info)
+        else:
+            # Bounded in-flight window: overlap up to `read_workers*8` GETs while
+            # emitting results in submission order, so peak memory stays O(window)
+            # instead of materializing every file body at once.
+            max_inflight = read_workers * 8
+            with ThreadPoolExecutor(max_workers=read_workers) as ex:
+                inflight = deque()
+
+                def _drain_one() -> None:
+                    _rel, data, info = inflight.popleft().result()
+                    if data is not None:
+                        _emit(_rel, data, info)
+
+                for rel in rels:
+                    if len(inflight) >= max_inflight:
+                        _drain_one()
+                    inflight.append(ex.submit(_read_and_analyze, rel))
+                while inflight:
+                    _drain_one()
 
         split_backend.write(rel_path=report_rel_path,
                             data=buf.getvalue().encode("utf-8"))
