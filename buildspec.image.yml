@@ -1,0 +1,22 @@
+# IMAGE LANE — docker build + push to ECR. Requires privileged_mode (docker-in-
+# docker). Env vars ECR_REPO_URL / AWS_ACCOUNT_ID / AWS_DEFAULT_REGION are set on
+# the CodeBuild project by Terraform.
+version: 0.2
+
+phases:
+  pre_build:
+    commands:
+      - echo "Logging in to ECR $ECR_REPO_URL ..."
+      - aws ecr get-login-password --region "$AWS_DEFAULT_REGION" | docker login --username AWS --password-stdin "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com"
+      - COMMIT="${CODEBUILD_RESOLVED_SOURCE_VERSION:-manual}"
+      - SHORT="${COMMIT:0:12}"
+  build:
+    commands:
+      - echo "Building image..."
+      - docker build -t "$ECR_REPO_URL:latest" -t "$ECR_REPO_URL:$SHORT" .
+  post_build:
+    commands:
+      - echo "Pushing image to ECR..."
+      - docker push "$ECR_REPO_URL:latest"
+      - docker push "$ECR_REPO_URL:$SHORT"
+      - echo "Pushed $ECR_REPO_URL:latest and :$SHORT"

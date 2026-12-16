@@ -1,0 +1,16 @@
+# Never bake harvested payer data, caches, venvs, or local scratch into the image.
+.venv/
+venv/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+.git/
+.env
+payer_raw_data_cache*/
+payer_split_data*/
+payer_url_list_active.csv
+payer_url_list_canary*.csv
+wellknown_probe_out/
+_hxprod_skipped_*/
+logs/
+*.pdf

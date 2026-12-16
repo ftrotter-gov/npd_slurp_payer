@@ -26,3 +26,6 @@ wellknown_probe_out/
 _hxprod_skipped_*/
 # Local working seed list (operator scratch; the committed seed is payer_url_list.csv).
 payer_url_list_active.csv
+.DS_Store
+__pycache__/
+*.pyc
