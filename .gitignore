@@ -1,6 +1,31 @@
 !payer_raw_data_cache/ReadMe.md
 payer_raw_data_cache/*
 venv/*
+.venv/
 .env
 __pycache__
+.pytest_cache/
 logs/*
+# The split (provenance-stamped) output belongs in the SEPARATE cache repo,
+# never in this public/CC0 repo.
+payer_split_data/
+# Manual canary-probe scratch (public Humana data, no PII, but not repo content).
+# The committed copy of the CapabilityStatement lives at
+# tests/fixtures/humana_capabilitystatement.json; this cache dir stays ignored.
+payer_raw_data_cache_canary/
+payer_split_data_canary/
+payer_url_list_canary.csv
+# Any raw/split cache or canary variant (e.g. the *_4xx canary subset) -- harvested
+# payer-directory data + provenance output are cache, NOT repo content, and must
+# never land in this public/CC0 repo regardless of the suffix used.
+payer_raw_data_cache*/
+payer_split_data*/
+payer_url_list_canary*.csv
+# Manual harvest scratch: /.well-known probe dumps and skipped-source snapshots.
+wellknown_probe_out/
+_hxprod_skipped_*/
+# Local working seed list (operator scratch; the committed seed is payer_url_list.csv).
+payer_url_list_active.csv
+.DS_Store
+__pycache__/
+*.pyc

@@ -1,2 +1,36 @@
-requests>=2.31.0
-python-dotenv>=1.0.0
+# FHIR Payer Slurp - Python dependencies
+#
+# The venv MUST be Python 3.10-3.13 (Great Expectations / inlaw do not support
+# 3.14). The system default here is 3.14; create the venv explicitly, e.g.:
+#     python3.12 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+
+# --- Core (Steps 10/20/30) ---------------------------------------------------
+python-dotenv==1.2.3
+boto3==1.43.91            # S3Backend (raw + split layers); tested against moto
+
+# --- Validation datapath deps (Steps 20/30 sampler + Step 40) ----------------
+# PO DECISION on D4: Candidate A -- the inlaw wrapper on the LEGACY GX 0.18 line.
+# The Phase-0 install-spike proved (against the real installed artifacts):
+#   * inlaw 0.1.0 + great_expectations 1.22.0 (latest)  -> BROKEN
+#       inlaw's sql_to_gx_df calls context.sources.pandas_default (the GX 0.18
+#       fluent API); GX 1.x renamed `.sources` to `.data_sources`, so the call
+#       raises AttributeError. inlaw 0.1.0 CANNOT run on GX 1.x.
+#   * inlaw 0.1.0 + great_expectations 0.18.22 (legacy) -> WORKS (chosen).
+# => great_expectations is PINNED to the 0.18 line and MUST NOT be bumped to 1.x
+#    without replacing inlaw. numpy is held <2 because GX 0.18 requires it.
+#
+# PACKAGING WART: inlaw 0.1.0 ships its modules under a top-level `src` package
+# (top_level.txt says `src`), so the classes import as `src.inlaw` / `src.dbtable`,
+# NOT `inlaw`. That wart is isolated in inlaw_compat.py -- import inlaw symbols
+# from there everywhere, so a future inlaw packaging fix is a one-line change.
+great_expectations==0.18.22
+inlaw==0.1.0
+numpy==1.26.4            # GX 0.18 requires numpy<2; pinned to the resolved version
+duckdb==1.5.5
+duckdb-engine==0.17.0
+sqlalchemy==2.0.52
+pandas==3.0.5
+
+# --- Test-only ---------------------------------------------------------------
+pytest==9.1.1
+moto==5.2.3
